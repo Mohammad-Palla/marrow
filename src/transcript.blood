@@ -1,0 +1,154 @@
+/// Reads the session files Claude Code and Codex keep on this computer.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum Agent { Claude, Codex }
+
+pub fn Agent.label(a: Agent) -> str {
+    match a { .Claude => "claude", .Codex => "codex" }
+}
+
+/// One tool call that looked at `sources`. `at` is the RFC 3339 time as written, which sorts by
+/// time. `output_len` is the size of what came back, in bytes.
+pub struct Look {
+    pub agent: Agent,
+    pub session: str,
+    /// The folder the session started in.
+    pub project: str,
+    pub at: str,
+    pub call: str,
+    pub sources: Vec<Source>,
+    pub output_len: u64 = 0,
+}
+
+/// The looks in one Claude Code transcript. Lines that aren't tool calls, and lines this version
+/// doesn't understand, are skipped.
+pub fn claude_looks(text: [u8]) -> Vec<Look> {
+    let looks: Vec<Look> = []
+    let by_call: Map<str, u64> = Map.new()
+    let project = ""
+    for_each_line(text) { line =>
+        if !mentions(line, "\"tool_use\"") && !mentions(line, "\"tool_result\"") { return }
+        try { claude_line(line, mut looks, mut by_call, mut project)? } catch { std.json.Bad { .. } => skip_line() }
+    }
+    looks
+}
+
+priv fn claude_line(
+    line: [u8],
+    mut looks: Vec<Look>,
+    mut by_call: Map<str, u64>,
+    mut project: str,
+) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let session = root.str_or("sessionId", "")?
+    let at = root.str_or("timestamp", "")?
+    let cwd = root.str_or("cwd", "/")?
+    if project.is_empty() { project = cwd.clone() }
+    let .Some(message) = root.opt_field("message")? else { return }
+    let .Some(content) = message.opt_field("content")? else { return }
+    if content.kind()? != .Array { return }
+    while content.next_elem()? is .Some(block) {
+        if block.kind()? != .Object { continue }
+        let kind = block.str_or("type", "")?
+        if kind == "tool_use" {
+            let call = block.str_or("id", "")?
+            if by_call.contains(call) { continue }
+            let .Some(input) = block.opt_field("input")? else { continue }
+            let sources = tool_sources(block.str_or("name", "")?, input, cwd)?
+            if sources.is_empty() { continue }
+            by_call.insert(call.clone(), looks.len())
+            looks.push(Look { agent: .Claude, session: session.clone(), project: project.clone(), at: at.clone(), call, sources })
+        } else if kind == "tool_result" {
+            if by_call.lookup(block.str_or("tool_use_id", "")?) is .Some(i) {
+                looks[i].output_len = block.field("content")?.raw()?.len
+            }
+        }
+    }
+}
+
+/// The looks in one Codex session file.
+pub fn codex_looks(text: [u8]) -> Vec<Look> {
+    let looks: Vec<Look> = []
+    let by_call: Map<str, u64> = Map.new()
+    let session = ""
+    let cwd = "/"
+    for_each_line(text) { line =>
+        if !mentions(line, "\"session_meta\"") && !mentions(line, "\"function_call") { return }
+        try { codex_line(line, mut looks, mut by_call, mut session, mut cwd)? } catch { std.json.Bad { .. } => skip_line() }
+    }
+    looks
+}
+
+priv fn codex_line(
+    line: [u8],
+    mut looks: Vec<Look>,
+    mut by_call: Map<str, u64>,
+    mut session: str,
+    mut cwd: str,
+) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let .Some(payload) = root.opt_field("payload")? else { return }
+    if payload.kind()? != .Object { return }
+    if root.str_or("type", "")? == "session_meta" {
+        session = payload.str_or("id", "")?
+        cwd = payload.str_or("cwd", "/")?
+        return
+    }
+    let kind = payload.str_or("type", "")?
+    let call = payload.str_or("call_id", "")?
+    if kind == "function_call" {
+        // Codex keeps the arguments as JSON inside a string.
+        let arguments = payload.str_or("arguments", "{}")?
+        let input = std.json.Cursor.new(std.bytes.of_str(arguments).view_of())
+        let sources = tool_sources(payload.str_or("name", "")?, input, cwd)?
+        if sources.is_empty() || by_call.contains(call) { return }
+        by_call.insert(call.clone(), looks.len())
+        looks.push(Look { agent: .Codex, session: session.clone(), project: cwd.clone(), at: root.str_or("timestamp", "")?, call, sources })
+    } else if kind == "function_call_output" {
+        if by_call.lookup(call) is .Some(i) { looks[i].output_len = payload.field("output")?.raw()?.len }
+    }
+}
+
+/// The sources one tool call reads, from the tool's name and input. Shared by the audit and the
+/// hooks. Edits are not reads.
+pub fn tool_sources(tool: str, input: std.json.Cursor, cwd: str) -> Vec<Source> fails { std.json.Bad } {
+    let found: Vec<Source> = []
+    if input.kind()? != .Object { return found }
+    match tool {
+        "Read" | "NotebookRead" => {
+            if input.opt_str("file_path")? is .Some(path) { found.push(Source { kind: .File, key: file_key(path, cwd) }) }
+        }
+        "WebFetch" => {
+            if input.opt_str("url")? is .Some(url) {
+                if url_key(url) is .Some(key) { found.push(Source { kind: .Url, key: key.clone() }) }
+            }
+        }
+        "Bash" | "Monitor" => {
+            if input.opt_str("command")? is .Some(command) { found = sources_of_command(command, cwd) }
+        }
+        "exec_command" => {
+            let from = file_key(input.str_or("workdir", ".")?, cwd)
+            if input.opt_str("cmd")? is .Some(command) { found = sources_of_command(command, from) }
+        }
+        _ => ()
+    }
+    found
+}
+
+/// A line this version can't read is left out: the formats are the agents' own and change.
+priv fn skip_line() {}
+
+priv fn mentions(line: [u8], needle: str) -> bool {
+    std.bytes.find(line, 0, line.len, needle) < line.len
+}
+
+/// Calls `f` with each non-empty line of `text`.
+priv fn for_each_line(text: [u8], f: [u8] -> ()) {
+    let at: u64 = 0
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        if end > at { f(text[at..end]) }
+        at = end + 1
+    }
+}

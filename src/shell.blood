@@ -1,0 +1,132 @@
+/// Reads which files and URLs a shell command looks at, without running it.
+///
+/// This is a reader, not a shell: it understands quoting, separators, redirections, here-documents
+/// and `cd`, and ignores what it can't be sure about.
+namespace marrow
+
+/// One word of a command. `starts` marks the first word after a separator, `output` the target
+/// of `>` or `>>`.
+priv struct Word { text: str, starts: bool, output: bool }
+
+priv fn shell_words(command: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let current = ""
+    let has_word = false
+    let starts = true
+    let output = false
+    let heredocs: Vec<str> = []
+    let i: u64 = 0
+    let n = command.len()
+    while i < n {
+        let c = command.byte(i)
+        if c == '\\' && i + 1 < n {
+            if command.byte(i + 1) != '\n' {
+                current.push(command[i + 1..next_boundary(command, i + 2)])
+                has_word = true
+            }
+            i = next_boundary(command, i + 2)
+        } else if c == '\'' || c == '"' {
+            let close = closing_quote(command, i + 1, c)
+            current.push(command[i + 1..close])
+            has_word = true
+            i = if close < n { close + 1 } else { n }
+        } else if c == '<' && command[i..].starts_with("<<") && !command[i..].starts_with("<<<") {
+            push_word(mut words, mut current, mut has_word, mut starts, mut output)
+            let at = i + 2
+            if at < n && command.byte(at) == '-' { at += 1 }
+            while at < n && (command.byte(at) == ' ' || command.byte(at) == '\'' || command.byte(at) == '"') { at += 1 }
+            let from = at
+            while at < n && is_name_byte(command.byte(at)) { at += 1 }
+            if at > from { heredocs.push(command[from..at].clone()) }
+            while at < n && (command.byte(at) == '\'' || command.byte(at) == '"') { at += 1 }
+            i = if at > i { at } else { i + 2 }
+        } else if c == '\n' {
+            push_word(mut words, mut current, mut has_word, mut starts, mut output)
+            starts = true
+            i += 1
+            for mark in heredocs { i = skip_heredoc(command, i, mark) }
+            heredocs.clear()
+        } else if c == '>' {
+            // `2>&1` and `2>/dev/null`: the digit belongs to the redirection.
+            if current == "2" || current == "1" || current == "&" { current = ""; has_word = false }
+            push_word(mut words, mut current, mut has_word, mut starts, mut output)
+            output = true
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '<' {
+            push_word(mut words, mut current, mut has_word, mut starts, mut output)
+            i += 1
+        } else if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' {
+            push_word(mut words, mut current, mut has_word, mut starts, mut output)
+            starts = true
+            output = false
+            i += 1
+        } else {
+            let end = next_boundary(command, i + 1)
+            current.push(command[i..end])
+            has_word = true
+            i = end
+        }
+    }
+    push_word(mut words, mut current, mut has_word, mut starts, mut output)
+    words
+}
+
+priv fn push_word(mut words: Vec<Word>, mut current: str, mut has_word: bool, mut starts: bool, mut output: bool) {
+    if !has_word { return }
+    words.push(Word { text: std.mem.take(mut current), starts, output })
+    has_word = false
+    starts = false
+    output = false
+}
+
+/// The first index at or after `from` where `text` can be split.
+priv fn next_boundary(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    if at > text.len() { text.len() } else { at }
+}
+
+priv fn closing_quote(text: str, from: u64, quote: u8) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != quote {
+        at += if quote == '"' && text.byte(at) == '\\' { 2 } else { 1 }
+    }
+    if at > text.len() { text.len() } else { at }
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// The index just past the line that closes a here-document, or the end of `text`.
+priv fn skip_heredoc(text: str, from: u64, mark: str) -> u64 {
+    let at = from
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let closes = text[at..end].trim() == mark
+        at = if end < text.len() { end + 1 } else { end }
+        if closes { return at }
+    }
+    at
+}
+
+/// The files and URLs `command` reads when run in `cwd`. Output redirections are not reads.
+pub fn sources_of_command(command: str, cwd: str) -> Vec<Source> {
+    let found: Vec<Source> = []
+    let here = cwd.clone()
+    let program = ""
+    let after_cd = false
+    for word in shell_words(command) {
+        if word.starts { program = word.text.clone(); after_cd = word.text == "cd"; continue }
+        if word.output { continue }
+        if after_cd {
+            if !word.text.contains("$") { here = file_key(word.text, here) }
+            after_cd = false
+            continue
+        }
+        if url_key(word.text) is .Some(url) { add_source(mut found, Source { kind: .Url, key: url.clone() }); continue }
+        if program == "echo" || program == "printf" { continue }
+        if looks_like_file(word.text) { add_source(mut found, Source { kind: .File, key: file_key(word.text, here) }) }
+    }
+    found
+}

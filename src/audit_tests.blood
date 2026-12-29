@@ -1,0 +1,69 @@
+namespace marrow
+
+const CLAUDE: str = r#"{"type":"user","message":{"content":"hi"}}
+{"type":"assistant","sessionId":"s1","cwd":"/repo","timestamp":"2026-12-01T10:00:00Z","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/repo/a.ts"}},{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/repo/b.ts"}}]}}
+{"type":"user","sessionId":"s1","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"0123456789"}]}}
+not json "tool_use"
+{"type":"assistant","sessionId":"s1","cwd":"/repo","timestamp":"2026-12-01T10:05:00Z","message":{"content":[{"type":"tool_use","id":"t3","name":"WebFetch","input":{"url":"https://example.com/#top","prompt":"p"}}]}}
+"#
+
+const CODEX: str = r#"{"timestamp":"2026-12-03T09:00:00Z","type":"session_meta","payload":{"id":"c1","cwd":"/repo"}}
+{"timestamp":"2026-12-03T09:01:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat a.ts src/c.ts\",\"workdir\":\"/repo\"}","call_id":"k1"}}
+{"timestamp":"2026-12-03T09:01:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"k1","output":"012345678901234567890123456789"}}
+"#
+
+test "a codex session that reads a claude session's file is a revisit" {
+    let looks = claude_looks(CLAUDE)
+    assert looks.len() == 2
+    assert looks[0].output_len == 12
+    for look in move codex_looks(CODEX) { looks.push(move look) }
+    let audit = summarize(move looks)
+    assert audit.claude_sessions == 1 && audit.codex_sessions == 1
+    assert audit.files == 2 && audit.urls == 1
+    assert audit.reads == 4 && audit.revisits == 1
+    assert audit.revisit_bytes == 16
+    assert audit.returning_reads == 4 && audit.returning_revisits == 1
+    assert audit.top.len() == 1
+    assert audit.top[0].source.key == "/repo/a.ts"
+    assert audit.first_day == "2026-12-01" && audit.last_day == "2026-12-03"
+}
+
+priv fn look(call: str, at: str) -> Look {
+    Look { agent: .Claude, session: "s", project: "/repo", at: at.clone(), call: call.clone(), sources: [Source { kind: .File, key: "/a.md" }] }
+}
+
+test "reading a file twice in one session is not a revisit" {
+    let audit = summarize([look("1", "2026-01-01"), look("2", "2026-01-02"), look("2", "2026-01-02")])
+    assert audit.reads == 2
+    assert audit.revisits == 0
+}
+
+test "shared totals carry no paths or urls" {
+    let looks = claude_looks(CLAUDE)
+    for look in move codex_looks(CODEX) { looks.push(move look) }
+    let audit = summarize(move looks)
+    let shared = audit.render("/home/ana", true)
+    assert !shared.contains("a.ts") && !shared.contains("/repo") && !shared.contains("example")
+    assert audit.render("/repo", false).contains("~/a.ts")
+}
+
+test "session files are found in nested folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/one/subagents")?
+        std.sys.write_text("/p/one/s.jsonl", CLAUDE)?
+        std.sys.write_text("/p/one/subagents/a.jsonl", "")?
+        std.sys.write_text("/p/one/notes.txt", "")?
+        assert session_files("/p") == ["/p/one/s.jsonl", "/p/one/subagents/a.jsonl"]
+        assert session_files("/missing").is_empty()
+        assert audit_folders("/p", "/missing").reads == 2
+    }
+}
+
+test "terminal escapes in a file name are not printed" {
+    assert short_key("/r/\u{1b}[31mx.md", "/home/a") == "/r/[31mx.md"
+}
+
+test "numbers read well" {
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1234567) == "1,234,567"
+    assert percent(1, 3) == 33 && percent(2, 3) == 67 && percent(0, 0) == 0
+}

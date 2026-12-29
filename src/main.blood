@@ -1,0 +1,36 @@
+namespace marrow
+
+/// Shows AI coding agents what earlier agents learned about a file or page, and whether it still holds.
+@derive(cli.Command)
+@cli.Command(name: "marrow", version: "0.1.0")
+pub enum Command {
+    /// Show how often your agents re-read what an earlier session had read. Changes nothing.
+    Audit {
+        @cli.Command(help: "Print totals only, with no paths or URLs")
+        share: bool,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match cli.parse<Command>(std.os.args())? {
+            .Audit { share } => run_audit(share)?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("marrow: $path: $kind"); 1 }
+        u => cli.report(u),
+    }
+}
+
+/// The folder `variable` names, or `fallback` inside the home folder.
+priv fn agent_folder(variable: str, fallback: str, home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(variable) ?? std.path.join(home, fallback)
+}
+
+fn run_audit(share: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let claude = std.path.join(agent_folder("CLAUDE_CONFIG_DIR", ".claude", home), "projects")
+    let codex = std.path.join(agent_folder("CODEX_HOME", ".codex", home), "sessions")
+    std.sys.Stdio.write_out(audit_folders(claude, codex).render(home, share))?
+}

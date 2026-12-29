@@ -1,0 +1,198 @@
+/// `marrow audit`: how often did agents go back to a source an earlier session had already read?
+namespace marrow
+
+/// A source that more than one session read. `revisits` counts reads after another session's.
+@derive(Eq, Show)
+pub struct Revisited { pub source: Source, pub sessions: u64, pub revisits: u64, pub bytes: u64 }
+
+pub struct Audit {
+    pub claude_sessions: u64 = 0,
+    pub codex_sessions: u64 = 0,
+    pub files: u64 = 0,
+    pub urls: u64 = 0,
+    pub reads: u64 = 0,
+    pub revisits: u64 = 0,
+    pub revisit_bytes: u64 = 0,
+    /// Reads and revisits made in folders that more than one session started in.
+    pub returning_reads: u64 = 0,
+    pub returning_revisits: u64 = 0,
+    pub first_day: str = "",
+    pub last_day: str = "",
+    /// Most revisited first.
+    pub top: Vec<Revisited> = [],
+}
+
+priv struct Seen { source: Source, sessions: Set<str>, revisits: u64, bytes: u64 }
+
+/// Summarizes `looks` in time order. A tool call that appears twice, as resumed sessions make it
+/// do, counts once.
+pub fn summarize(move looks: Vec<Look>) -> Audit {
+    looks.sort_by_key { look => look.at.clone() }
+    let audit = Audit {}
+    let calls: Set<str> = Set.new()
+    let claude: Set<str> = Set.new()
+    let codex: Set<str> = Set.new()
+    let index: Map<str, u64> = Map.new()
+    let projects = returning_projects(looks)
+    let seen: Vec<Seen> = []
+    for look in looks {
+        if !look.call.is_empty() && !calls.insert(look.call.clone()) { continue }
+        let _ = match look.agent {
+            .Claude => claude.insert(look.session.clone()),
+            .Codex => codex.insert(look.session.clone()),
+        }
+        let day = if look.at.len() >= 10 && look.at.is_char_boundary(10) { look.at[0..10].clone() } else { "" }
+        if audit.first_day.is_empty() { audit.first_day = day.clone() }
+        if !day.is_empty() { audit.last_day = move day }
+        let returning = projects.contains(look.project)
+        for source in look.sources {
+            audit.reads += 1
+            if returning { audit.returning_reads += 1 }
+            let at = match index.lookup(source.key) {
+                .Some(i) => i,
+                .None => {
+                    if source.kind == .File { audit.files += 1 } else { audit.urls += 1 }
+                    index.insert(source.key.clone(), seen.len())
+                    seen.push(Seen { source: source.clone(), sessions: Set.new(), revisits: 0, bytes: 0 })
+                    seen.len() - 1
+                }
+            }
+            let others = seen[at].sessions.len() - (if seen[at].sessions.contains(look.session) { 1 } else { 0 })
+            if others > 0 {
+                let share = look.output_len / look.sources.len()
+                audit.revisits += 1
+                if returning { audit.returning_revisits += 1 }
+                audit.revisit_bytes += share
+                seen[at].revisits += 1
+                seen[at].bytes += share
+            }
+            let _ = seen[at].sessions.insert(look.session.clone())
+        }
+    }
+    audit.claude_sessions = claude.len()
+    audit.codex_sessions = codex.len()
+    audit.top = [
+        Revisited { source: s.source.clone(), sessions: s.sessions.len(), revisits: s.revisits, bytes: s.bytes }
+        for s in seen if s.revisits > 0
+    ]
+    audit.top.sort_by { (a: Revisited, b: Revisited) -> Ordering =>
+        if a.revisits != b.revisits { b.revisits.cmp(a.revisits) } else { a.source.key.cmp(b.source.key) }
+    }
+    audit
+}
+
+/// The folders that more than one session started in.
+priv fn returning_projects(looks: Vec<Look>) -> Set<str> {
+    let first: Map<str, str> = Map.new()
+    let found: Set<str> = Set.new()
+    for look in looks {
+        match first.lookup(look.project) {
+            .Some(session) => if session != look.session { let _ = found.insert(look.project.clone()) },
+            .None => first.insert(look.project.clone(), look.session.clone()),
+        }
+    }
+    found
+}
+
+/// Whole-number percentage, rounded, or 0 when `whole` is 0.
+pub fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 { 0 } else { (part * 200 + whole) / (whole * 2) }
+}
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn plural(n: u64, one: str) -> str {
+    if n == 1 { "1 $one" } else { "${grouped(n)} ${one}s" }
+}
+
+/// The report. With `share`, only totals: no paths, URLs or names.
+pub fn Audit.render(audit: Audit, home: str, share: bool) -> str {
+    let sessions = audit.claude_sessions + audit.codex_sessions
+    if audit.reads == 0 {
+        return "marrow audit: no file or URL reads found.\n\nIt looks in ~/.claude/projects and ~/.codex/sessions (or CLAUDE_CONFIG_DIR and CODEX_HOME).\n"
+    }
+    let out = "marrow audit: what your agents went back and read again\n\n"
+    out.push("  Sessions     ${grouped(sessions)} (Claude Code ${grouped(audit.claude_sessions)}, Codex ${grouped(audit.codex_sessions)}), ${audit.first_day} to ${audit.last_day}\n")
+    out.push("  Sources      ${plural(audit.files, "file")}, ${plural(audit.urls, "URL")}\n")
+    out.push("  Reads        ${grouped(audit.reads)}\n")
+    out.push("  Read again   ${grouped(audit.revisits)} reads (${percent(audit.revisits, audit.reads)}%) went to a source an earlier session had already read\n")
+    if audit.returning_reads > 0 && audit.returning_reads < audit.reads {
+        out.push("               ${percent(audit.returning_revisits, audit.returning_reads)}% in folders with more than one session\n")
+    }
+    out.push("  Re-reading   about ${grouped(audit.revisit_bytes / 4)} tokens of output\n")
+    if share {
+        out.push("\nTotals only: no paths, URLs or content. Made on this computer with marrow.\n")
+        return out
+    }
+    if !audit.top.is_empty() {
+        out.push("\n  Most often read again\n")
+        for i in 0..audit.top.len() {
+            if i == 10 { break }
+            let r = audit.top[i]
+            out.push("  ${pad_left("${r.revisits}", 5)}x in ${pad_left("${r.sessions}", 2)} sessions  ${short_key(r.source.key, home)}\n")
+        }
+    }
+    out.push("\nRead-only: nothing was changed or sent. `marrow audit --share` prints totals you can post.\n")
+    out
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    let out = " ".repeat(width - text.len())
+    out.push(text)
+    out
+}
+
+/// `key` with the home directory written as `~`, and control characters removed so a file name
+/// can't write to the terminal.
+priv fn short_key(key: str, home: str) -> str {
+    let shown = if home.len() > 1 && key.starts_with(home) { "~${key[home.len()..]}" } else { key.clone() }
+    let out = ""
+    for c in shown.chars() {
+        let scalar: u32 = c
+        if scalar >= 32 && scalar != 127 && !(scalar >= 128 && scalar < 160) { out.push(std.text.from_scalar(scalar)) }
+    }
+    out
+}
+
+/// Every `.jsonl` file under `root`, in name order. A folder that can't be listed is skipped.
+pub fn session_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let folders: Vec<str> = [root.clone()]
+    while (try folders.pop()) is .Ok(folder) {
+        let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            match entry.kind {
+                .Dir => folders.push(move path),
+                .File => if entry.name.ends_with(".jsonl") { files.push(move path) },
+                .Symlink | .Other => (),
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+/// Reads both agents' sessions and summarizes them.
+pub fn audit_folders(claude: str, codex: str) -> Audit needs { std.sys.Fs } {
+    let looks: Vec<Look> = []
+    for path in session_files(claude) {
+        let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        for look in move claude_looks(text.view_of()) { looks.push(move look) }
+    }
+    for path in session_files(codex) {
+        let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        for look in move codex_looks(text.view_of()) { looks.push(move look) }
+    }
+    summarize(move looks)
+}

@@ -1,0 +1,53 @@
+namespace marrow
+
+priv fn keys(command: str) -> str {
+    std.text.join([s.key.clone() for s in sources_of_command(command, "/repo")], " ")
+}
+
+test "urls lose fragments and prose punctuation" {
+    assert url_key("https://sqlite.org/wal.html#ckpt") == .Some("https://sqlite.org/wal.html")
+    assert url_key("(see https://example.com/a/).") == .Some("https://example.com/a")
+    assert url_key("url=http://localhost:3000/x?q=1") == .Some("http://localhost:3000/x?q=1")
+    assert url_key("https://$$HOST/x") == .None
+    assert url_key("https://") == .None
+    assert url_key("main.ts") == .None
+}
+
+test "files need a known extension" {
+    assert looks_like_file("src/app.TS")
+    assert looks_like_file("README.md")
+    assert !looks_like_file("example.com")
+    assert !looks_like_file("1.25.3")
+    assert !looks_like_file("--config=a.json")
+    assert !looks_like_file("src/*.ts")
+    assert !looks_like_file("HEAD:src/a.ts")
+}
+
+test "commands name the files they read" {
+    assert keys("sed -n '1,20p' src/a.ts") == "/repo/src/a.ts"
+    assert keys("cat a.md b.md | head -3") == "/repo/a.md /repo/b.md"
+    assert keys("cd web && cat ../x.json ./y.json") == "/repo/x.json /repo/web/y.json"
+    assert keys("cd \"/tmp/my dir\"; cat 'a.py'") == "/tmp/my dir/a.py"
+    assert keys("curl -sL 'https://example.com/a?b=1' | jq .") == "https://example.com/a?b=1"
+}
+
+test "commands leave out what they write and what they only quote" {
+    assert keys("cat a.md > out.md 2>&1") == "/repo/a.md"
+    assert keys("echo see b.md") == ""
+    assert keys("python3 - <<'EOF'\nopen('c.py')\ncat d.py\nEOF\ncat e.py") == "/repo/e.py"
+    assert keys("node -e \"require('./f.js'); run()\"") == ""
+}
+
+test "odd input ends quietly" {
+    assert keys("cat 'unclosed.md") == "/repo/unclosed.md"
+    assert keys("cat <<") == ""
+    assert keys("\\") == ""
+    assert keys("cat é.md ünï/ç.ts") == "/repo/é.md /repo/ünï/ç.ts"
+}
+
+test "any text is safe to read" (seed: u64, mut t: std.Tape) {
+    let pieces = ["'", "\"", "\\", "<<", "<", ">", "\n", " ", "é", "$", "a.md", "https://x.y/z", "#", ";", "|", "cd ", "EOF", "-", "2", "&"]
+    let command = ""
+    for _ in 0..t.pick(24) { command.push(pieces[t.pick(pieces.len())]) }
+    for s in sources_of_command(command, "/repo") { assert !s.key.is_empty() }
+}

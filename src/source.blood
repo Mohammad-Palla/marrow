@@ -1,0 +1,74 @@
+/// Sources: the files and URLs an agent touched, named the same way whichever agent or
+/// command reached them.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum SourceKind { File, Url }
+
+/// A file (absolute, normalized path) or a URL (no fragment, no trailing slash).
+@derive(Eq, Show)
+pub struct Source { pub kind: SourceKind, pub key: str }
+
+/// Extensions that make a bare word such as `main.ts` a file rather than a domain or a version.
+const EXTENSIONS: [str; 58] = [
+    "astro", "bash", "blood", "c", "cc", "cfg", "cjs", "clj", "conf", "cpp", "cs", "css", "csv", "dart",
+    "ex", "exs", "go", "gradle", "graphql", "h", "hpp", "html", "ini", "ipynb", "java", "js", "json",
+    "jsonc", "jsonl", "jsx", "kt", "lock", "lua", "md", "mdx", "mjs", "php", "prisma", "proto", "py",
+    "rb", "rs", "rst", "scala", "scss", "sh", "sql", "svelte", "swift", "tex", "tf", "toml", "ts",
+    "tsx", "txt", "vue", "yaml", "yml",
+]
+
+pub fn is_known_extension(ext: str) -> bool {
+    let lower = std.text.ascii_lower_str(ext)
+    for known in EXTENSIONS {
+        if known == lower { return true }
+    }
+    false
+}
+
+/// The absolute, normalized form of `path` as seen from `cwd`.
+pub fn file_key(path: str, cwd: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(cwd, path)) }
+}
+
+/// The URL inside `word`, or `.None`. Drops the fragment, trailing slashes and the punctuation
+/// that prose and shells leave behind.
+pub fn url_key(word: str) -> Option<str> {
+    let start = word.find("https://") ?? (word.find("http://") ?? word.len())
+    if start == word.len() { return .None }
+    let end = start
+    while end < word.len() && !is_url_stop(word.byte(end)) && word.byte(end) != '#' { end += 1 }
+    while end > start && is_url_tail(word.byte(end - 1)) { end -= 1 }
+    let url = word[start..end]
+    // A template such as `https://$HOST/x` names no page.
+    if url.len() <= "https://".len() || url.contains("$") || url.contains("{") { return .None }
+    .Some(url.clone())
+}
+
+priv fn is_url_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' || b == '\\' || b == '|' || b == '^'
+}
+
+priv fn is_url_tail(b: u8) -> bool {
+    b == '/' || b == '.' || b == ',' || b == ';' || b == ':' || b == ')' || b == ']' || b == '!' || b == '?'
+}
+
+/// Whether `word` reads as a path to one text file: no globs, variables or spaces, and a known
+/// extension.
+pub fn looks_like_file(word: str) -> bool {
+    if word.is_empty() || word.len() > 1024 || word.starts_with("-") { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b <= ' ' || b == '*' || b == '?' || b == '$' || b == '{' || b == '}' || b == '=' || b == ':' || b == ','
+            || b == '(' || b == ')' || b == '[' || b == ']' || b == '\\' || b == '"' || b == '\'' || b == '^' { return false }
+    }
+    if std.path.extension_view(word) is .Some(ext) { is_known_extension(ext) } else { false }
+}
+
+/// Appends `source` unless `list` has it.
+pub fn add_source(mut list: Vec<Source>, move source: Source) {
+    for seen in list {
+        if seen == source { return }
+    }
+    list.push(move source)
+}
