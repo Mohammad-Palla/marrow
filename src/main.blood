@@ -2,7 +2,7 @@ namespace marrow
 
 /// Shows AI coding agents what earlier agents learned about a file or page, and whether it still holds.
 @derive(cli.Command)
-@cli.Command(name: "marrow", version: "0.1.1")
+@cli.Command(name: "marrow", version: "0.1.2")
 pub enum Command {
     /// Show how often your agents re-read what an earlier session had read. Changes nothing.
     Audit {
