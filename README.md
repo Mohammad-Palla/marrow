@@ -18,22 +18,26 @@ It reads the session files Claude Code and Codex already keep on your computer a
 marrow audit: what your agents went back and read again
 
   Sessions     9 (Claude Code 5, Codex 4), 2026-01-31 to 2026-12-29
-  Sources      363 files, 87 URLs
-  Reads        735
-  Read again   81 reads (11%) went to a source an earlier session had already read
-               14% in folders with more than one session
-  Re-reading   about 71,442 tokens of output
+               7 conversations, counting resumed and forked sessions once
+  Sources      375 files, 89 URLs
+  Reads        758
+  Read again   20 reads (3%) were a session's first look at a source an earlier session had read
+               12% in folders with more than one session
+  Repeats      31 more looks at those sources later in the same sessions
+  Re-reading   about 20,465 tokens of output
 ```
 
-That is one developer's real history, and 11% is not a dramatic number. **We want yours**, high or low, because it decides whether the rest gets built. `marrow audit --share` prints totals only, with no paths, URLs or content.
+That is one developer's real history, and 3% is a low number. **We want yours**, high or low, because it decides whether the rest gets built. `marrow audit --share` prints totals only, with no paths, URLs or content.
 
 The audit changes nothing and sends nothing.
 
 ### What it counts
 
 - **Read:** a tool call that opened a file or URL, including files named in shell commands such as `sed -n 1,40p src/a.ts`. Edits don't count.
-- **Read again:** a different, earlier session had read that source. Reading a file twice in one session doesn't count.
-- **Tokens:** the size of what came back, divided by 4. An estimate.
+- **Read again:** a session's first look at a source that a different, earlier session had read. A resumed or forked session counts as the same session as the one it came from, because it starts with that context.
+- **Repeats:** the session's further looks at those same sources. They are listed separately because the session had already seen the source itself.
+- **Tokens:** the size of what came back on those first looks, divided by 4. An estimate.
+- **Changed in 0.1.1:** 0.1.0 counted repeats and forked sessions as "read again", so its percentages were too high. Please run the audit again if you used it.
 - **Missed:** files a script opens by itself, files without a common text extension, and Codex's hosted web search.
 
 ## Install

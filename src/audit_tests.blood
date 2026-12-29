@@ -38,6 +38,28 @@ test "reading a file twice in one session is not a revisit" {
     assert audit.revisits == 0
 }
 
+priv fn look_in(session: str, call: str, at: str) -> Look {
+    Look { agent: .Claude, session: session.clone(), project: "/repo", at: at.clone(), call: call.clone(), sources: [Source { kind: .File, key: "/a.md" }], output_len: 8 }
+}
+
+test "a later session's first look is a revisit and its other looks are repeats" {
+    let audit = summarize([look_in("a", "1", "2026-01-01"), look_in("b", "2", "2026-01-02"), look_in("b", "3", "2026-01-03"), look_in("b", "4", "2026-01-04")])
+    assert audit.reads == 4 && audit.conversations == 2
+    assert audit.revisits == 1 && audit.repeats == 2
+    assert audit.revisit_bytes == 8
+}
+
+test "a session forked from another is the same conversation" {
+    // b and c start as copies of a, so they share its first call.
+    let audit = summarize([
+        look_in("a", "1", "2026-01-01"), look_in("b", "1", "2026-01-01"), look_in("c", "1", "2026-01-01"),
+        look_in("b", "2", "2026-01-02"), look_in("a", "3", "2026-01-03"), look_in("c", "4", "2026-01-04"),
+    ])
+    assert audit.reads == 4 && audit.conversations == 1
+    assert audit.revisits == 0 && audit.repeats == 0
+    assert audit.returning_reads == 0
+}
+
 test "shared totals carry no paths or urls" {
     let looks = claude_looks(CLAUDE)
     for look in move codex_looks(CODEX) { looks.push(move look) }
