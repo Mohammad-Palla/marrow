@@ -7,7 +7,7 @@ jobs:
   test:
     strategy:
       fail-fast: false
-      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15] }
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26] }
     runs-on: ${{ matrix.os }}
     env: { BLOOD_VERSION: 0.0.26, BLOOD_CPU: generic }
     steps:
