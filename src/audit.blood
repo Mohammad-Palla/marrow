@@ -25,6 +25,7 @@ pub struct Audit {
     pub last_day: str = "",
     /// Most revisited first.
     pub top: Vec<Revisited> = [],
+    pub tokens: Tokens = .{},
 }
 
 /// `later` holds the conversations that came to the source after another had read it.
@@ -174,6 +175,7 @@ pub fn Audit.render(audit: Audit, home: str, share: bool) -> str {
     out.push("  Repeats      ${grouped(audit.repeats)} more looks at those sources later in the same sessions\n")
     out.push("  Re-reading   about ${grouped(audit.revisit_bytes / 4)} tokens of output\n")
     if share {
+        out.push(audit.tokens.render(true))
         out.push("\nTotals only: no paths, URLs or content. Made on this computer with marrow.\n")
         return out
     }
@@ -185,6 +187,7 @@ pub fn Audit.render(audit: Audit, home: str, share: bool) -> str {
             out.push("  ${pad_left("${r.revisits}", 5)}x in ${pad_left("${r.sessions}", 2)} sessions  ${short_key(r.source.key, home)}\n")
         }
     }
+    out.push(audit.tokens.render(false))
     out.push("\nRead-only: nothing was changed or sent. `marrow audit --share` prints totals you can post.\n")
     out
 }
@@ -230,13 +233,18 @@ pub fn session_files(root: str) -> Vec<str> needs { std.sys.Fs } {
 /// Reads both agents' sessions and summarizes them.
 pub fn audit_folders(claude: str, codex: str) -> Audit needs { std.sys.Fs } {
     let looks: Vec<Look> = []
+    let tokens = Tokens {}
+    let counted = Counted.new()
     for path in session_files(claude) {
         let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        add_transcript(text.view_of(), mut tokens, mut counted)
         for look in move claude_looks(text.view_of()) { looks.push(move look) }
     }
     for path in session_files(codex) {
         let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
         for look in move codex_looks(text.view_of()) { looks.push(move look) }
     }
-    summarize(move looks)
+    let audit = summarize(move looks)
+    audit.tokens = move tokens
+    audit
 }

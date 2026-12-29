@@ -15,13 +15,13 @@ const CODEX: str = r#"{"timestamp":"2026-12-03T09:00:00Z","type":"session_meta",
 test "a codex session that reads a claude session's file is a revisit" {
     let looks = claude_looks(CLAUDE)
     assert looks.len() == 2
-    assert looks[0].output_len == 12
+    assert looks[0].output_len == 10
     for look in move codex_looks(CODEX) { looks.push(move look) }
     let audit = summarize(move looks)
     assert audit.claude_sessions == 1 && audit.codex_sessions == 1
     assert audit.files == 2 && audit.urls == 1
     assert audit.reads == 4 && audit.revisits == 1
-    assert audit.revisit_bytes == 16
+    assert audit.revisit_bytes == 15
     assert audit.returning_reads == 4 && audit.returning_revisits == 1
     assert audit.top.len() == 1
     assert audit.top[0].source.key == "/repo/a.ts"

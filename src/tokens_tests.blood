@@ -1,0 +1,100 @@
+namespace marrow
+
+/// One request that calls Read on `path`, then its result. `n` names the request and the call.
+priv fn turn(n: u64, at: str, model: str, usage: str, path: str, output: str) -> str {
+    let out = "{\"type\":\"assistant\",\"cwd\":\"/r\",\"timestamp\":\"$at\",\"message\":{\"id\":\"m$n\",\"model\":\"$model\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t$n\",\"name\":\"Read\",\"input\":{\"file_path\":\"$path\"}}],\"usage\":{$usage}}}\n"
+    out.push("{\"type\":\"user\",\"cwd\":\"/r\",\"timestamp\":\"$at\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t$n\",\"content\":\"$output\"}]}}\n")
+    out
+}
+
+priv fn used(write: u64, cached: u64) -> str {
+    "\"input_tokens\":0,\"cache_creation_input_tokens\":$write,\"cache_read_input_tokens\":$cached,\"output_tokens\":100,\"cache_creation\":{\"ephemeral_1h_input_tokens\":$write}"
+}
+
+priv fn totals_of(transcripts: Vec<str>) -> Tokens {
+    let totals = Tokens {}
+    let counted = Counted.new()
+    for text in transcripts { add_transcript(text, mut totals, mut counted) }
+    totals
+}
+
+const COMPACT: str = "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"c1\"}\n"
+const BODY: str = "alpha line one\\nbravo line two\\ncharlie line three\\ndelta line four"
+const NUMBERED: str = "1\\talpha line one\\n2\\tbravo line two\\n3\\tcharlie line three\\n4\\tdelta line four"
+
+test "cost matches what Claude Code recorded for a real session" {
+    // Its cost record: $18.2218166 for these counts on Sonnet 5.5.
+    let usage = "\"input_tokens\":9659,\"cache_creation_input_tokens\":2744065,\"cache_read_input_tokens\":58440516,\"output_tokens\":138327,\"cache_creation\":{\"ephemeral_1h_input_tokens\":2743343}"
+    let t = totals_of([turn(1, "2026-12-01T10:00:00Z", "claude-sonnet-5-5", usage, "/r/a.md", "x")])
+    assert t.cost() == 18221816600
+}
+
+test "a cache rebuild after a break is counted, and one after a compaction is not" {
+    let one = turn(1, "2026-12-01T10:00:00Z", "claude-sonnet-5-5", used(100000, 0), "/r/a.md", "x")
+    let back = turn(2, "2026-12-01T12:00:00Z", "claude-sonnet-5-5", used(101000, 0), "/r/b.md", "x")
+    let t = totals_of(["$one$back"])
+    assert t.breaks == 1 && t.break_tokens == 100000 && t.switches == 0
+    // Saved at $4 per million instead of read at $0.10.
+    assert t.break_cost == 390000000
+    assert totals_of(["$one$COMPACT$back"]).breaks == 0
+    let soon = turn(2, "2026-12-01T10:01:00Z", "claude-sonnet-5-5", used(1000, 100000), "/r/b.md", "x")
+    assert totals_of(["$one$soon"]).breaks == 0
+}
+
+test "changing model is told apart from a break" {
+    let one = turn(1, "2026-12-01T10:00:00Z", "claude-sonnet-5-5", used(100000, 0), "/r/a.md", "x")
+    let two = turn(2, "2026-12-01T12:00:00Z", "claude-opus-5-6", used(101000, 0), "/r/b.md", "x")
+    let t = totals_of(["$one$two"])
+    assert t.switches == 1 && t.switch_tokens == 100000 && t.breaks == 0
+}
+
+test "a forked transcript's copied requests count once" {
+    let one = turn(1, "2026-12-01T10:00:00Z", "claude-sonnet-5-5", used(1000, 0), "/r/a.md", BODY)
+    let two = turn(2, "2026-12-01T10:01:00Z", "claude-sonnet-5-5", used(100, 1000), "/r/a.md", BODY)
+    let t = totals_of([one.clone(), "$one$two"])
+    assert t.requests == 2 && t.context == 2100
+    assert t.relooks.shown == 1
+}
+
+test "looks at an opened file are sorted by why they happened" {
+    let m = "claude-sonnet-5-5"
+    let at = "2026-12-01T10:00:00Z"
+    let one = turn(1, at, m, used(1000, 0), "/r/a.md", BODY)
+    // Read numbers its lines and `cat` doesn't: still the same text.
+    let same = turn(2, at, m, used(1000, 0), "/r/a.md", NUMBERED)
+    assert totals_of(["$one$same"]).relooks == Relooks { shown: 1 }
+    assert totals_of(["$one$COMPACT$same"]).relooks == Relooks { compacted: 1 }
+    let part = turn(2, at, m, used(1000, 0), "/r/a.md", "echo line five\\nfoxtrot line six\\ngolf line seven")
+    assert totals_of(["$one$part"]).relooks == Relooks { other: 1 }
+    let edit = "{\"type\":\"assistant\",\"cwd\":\"/r\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"e\",\"name\":\"Edit\",\"input\":{\"file_path\":\"a.md\"}}],\"usage\":{}}}\n"
+    assert totals_of(["$one$edit$part"]).relooks == Relooks { edited: 1 }
+    let elsewhere = turn(2, at, m, used(1000, 0), "/r/b.md", BODY)
+    assert totals_of(["$one$elsewhere"]).relooks == Relooks {}
+}
+
+test "an image counts as an image, not as its base64 text" {
+    let line = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"image\",\"source\":{\"data\":\"${"A".repeat(90000)}\"}}]}]}}"
+    let root = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let block = root.field("message")?.field("content")?.index(0)?
+    assert result_size(block.field("content")?)? == 6000
+}
+
+test "requests to unknown models are left out and said so" {
+    let t = totals_of([
+        turn(1, "2026-12-01T10:00:00Z", "someone-elses-model", used(1000, 0), "/r/a.md", "x"),
+        turn(2, "2026-12-01T10:00:00Z", "claude-opus-4-1-20250805", used(1000, 0), "/r/a.md", "x"),
+    ])
+    assert t.unpriced == 1 && t.requests == 1
+    assert t.write_cost == 30000000
+    assert t.render(true).contains("1 request to a model")
+    assert !t.render(true).contains("$$")
+}
+
+test "stray repeated lines are not repeated output" {
+    let none: Set<u64> = Set.new()
+    let first = seen_before("import os\nimport sys\nfn main() here", none, none)
+    let known: Set<u64> = Set.new()
+    for line in first.lines { let _ = known.insert(line) }
+    assert seen_before("import os\nimport sys\nsomething new", known, none).shown == 0
+    assert seen_before("import os\nimport sys\nfn main() here\n", known, none).shown == first.telling
+}

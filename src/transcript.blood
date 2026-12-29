@@ -61,7 +61,7 @@ priv fn claude_line(
             looks.push(Look { agent: .Claude, session: session.clone(), project: project.clone(), at: at.clone(), call, sources })
         } else if kind == "tool_result" {
             if by_call.lookup(block.str_or("tool_use_id", "")?) is .Some(i) {
-                looks[i].output_len = block.field("content")?.raw()?.len
+                looks[i].output_len = result_size(block.field("content")?)?
             }
         }
     }
@@ -106,7 +106,7 @@ priv fn codex_line(
         by_call.insert(call.clone(), looks.len())
         looks.push(Look { agent: .Codex, session: session.clone(), project: cwd.clone(), at: root.str_or("timestamp", "")?, call, sources })
     } else if kind == "function_call_output" {
-        if by_call.lookup(call) is .Some(i) { looks[i].output_len = payload.field("output")?.raw()?.len }
+        if by_call.lookup(call) is .Some(i) { looks[i].output_len = result_size(payload.field("output")?)? }
     }
 }
 

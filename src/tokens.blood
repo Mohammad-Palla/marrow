@@ -1,0 +1,426 @@
+/// Where Claude Code's tokens went, and which of them looked avoidable. Every request sends the
+/// whole conversation again, so an output costs once to add and once more per later request.
+namespace marrow
+
+/// What an image adds to the context, about. Its base64 text is far longer than that.
+const IMAGE_TOKENS: u64 = 1500
+/// Tool output beyond this many tokens counts as long.
+const LONG_OUTPUT: u64 = 2000
+/// Context beyond this many tokens counts as large.
+const LARGE_CONTEXT: u64 = 200000
+/// A cache rebuild smaller than this is ordinary churn.
+const REBUILD: u64 = 5000
+/// The shortest cache lifetime. After a longer gap, a rebuild is put down to the break.
+const BREAK_SECONDS: i64 = 300
+/// Lines shorter than this, such as `}`, say nothing about whether text was seen before.
+const TELLING_LINE: u64 = 8
+
+/// List prices in thousandths of a dollar per million tokens. A 5-minute cache write costs 1.25
+/// times `input`, a 1-hour one 2 times, and output 5 times.
+@derive(Copy, Eq, Show)
+pub struct Price { pub input: u64, pub cached: u64 }
+
+/// List price of `model` for a prompt of `context` tokens, from Anthropic's pricing page on
+/// 2026-12-29. Longer names come before the names they start with.
+pub fn price_of(model: str, context: u64) -> Option<Price> {
+    let known: [(str, u64, u64); 19] = [
+        ("claude-fable-5-2", 8000, 200), ("claude-mythos-5-2", 8000, 200),
+        ("claude-fable-5-1", 10000, 250), ("claude-mythos-5-1", 10000, 250),
+        ("claude-fable-5", 10000, 1000), ("claude-mythos-5", 10000, 1000),
+        ("claude-opus-5-6", 4000, 200), ("claude-opus-5-5", 4000, 200), ("claude-opus-5", 5000, 500),
+        ("claude-opus-4-8", 5000, 500), ("claude-opus-4-7", 5000, 500), ("claude-opus-4-6", 5000, 500),
+        ("claude-opus-4-5", 5000, 500), ("claude-opus-4", 15000, 1500),
+        ("claude-sonnet-5-6", 2000, 100), ("claude-sonnet-5-5", 2000, 100), ("claude-sonnet-5", 2000, 200),
+        ("claude-sonnet-4", 3000, 300), ("claude-haiku-4-5", 1000, 100),
+    ]
+    if model.starts_with("claude-haiku-5-5") {
+        return .Some(if context > 100000 { Price { input: 500, cached: 50 } } else { Price { input: 100, cached: 10 } })
+    }
+    for row in known {
+        if model.starts_with(row.0) { return .Some(Price { input: row.1, cached: row.2 }) }
+    }
+    .None
+}
+
+/// Tokens in one context, by kind. The kinds overlap: a long output can also be a repeated one.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub tools: u64 = 0,
+    /// Lines the agent already had in its context.
+    pub shown: u64 = 0,
+    /// Lines it had before a compaction and fetched again.
+    pub refetched: u64 = 0,
+    /// The part of each output beyond `LONG_OUTPUT`.
+    pub long: u64 = 0,
+    pub images: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+/// Looks at a source the same conversation had looked at before, by reason.
+@derive(Copy, Eq, Show)
+pub struct Relooks {
+    pub shown: u64 = 0,
+    pub compacted: u64 = 0,
+    pub edited: u64 = 0,
+    pub other: u64 = 0,
+}
+
+/// Costs are in billionths of a dollar.
+pub struct Tokens {
+    pub requests: u64 = 0,
+    /// Requests to a model with no known price. Every other total leaves them out.
+    pub unpriced: u64 = 0,
+    pub context: u64 = 0,
+    pub compactions: u64 = 0,
+    pub write_cost: u64 = 0,
+    pub cached_cost: u64 = 0,
+    pub fresh_cost: u64 = 0,
+    pub output_cost: u64 = 0,
+    pub breaks: u64 = 0,
+    pub break_tokens: u64 = 0,
+    pub break_cost: u64 = 0,
+    pub switches: u64 = 0,
+    pub switch_tokens: u64 = 0,
+    pub switch_cost: u64 = 0,
+    pub large_requests: u64 = 0,
+    pub large_cost: u64 = 0,
+    /// What each kind of tool output cost to add and then carry.
+    pub held_cost: Held = .{},
+    pub relooks: Relooks = .{},
+}
+
+pub fn Tokens.cost(t: Tokens) -> u64 { t.write_cost + t.cached_cost + t.fresh_cost + t.output_cost }
+
+/// Request and call IDs already counted, since a forked session's file repeats its parent's.
+pub struct Counted { ids: Set<str> }
+
+pub fn Counted.new() -> Counted { Counted { ids: Set.new() } }
+
+priv struct Request {
+    model: str,
+    first: i64,
+    last: i64,
+    fresh: u64,
+    write_5m: u64,
+    write_1h: u64,
+    cached: u64,
+    output: u64,
+    held: Held,
+    compacted: bool,
+    counted: bool,
+}
+
+priv fn Request.context(r: Request) -> u64 { r.fresh + r.write_5m + r.write_1h + r.cached }
+
+/// What reading one transcript has built up so far.
+priv struct Thread {
+    requests: Vec<Request>,
+    current: str,
+    compacted: bool,
+    held: Held,
+    in_context: Set<u64>,
+    ever: Set<u64>,
+    calls: Map<str, Vec<Source>>,
+    /// Sources looked at, and whether an edit followed the last look.
+    looked: Map<str, bool>,
+}
+
+/// Adds one Claude Code transcript to `totals`.
+pub fn add_transcript(text: [u8], mut totals: Tokens, mut counted: Counted) {
+    let thread = Thread {
+        requests: [], current: "", compacted: false, held: Held {},
+        in_context: Set.new(), ever: Set.new(), calls: Map.new(), looked: Map.new(),
+    }
+    for_each_line(text) { line =>
+        if !mentions(line, "\"usage\"") && !mentions(line, "\"tool_result\"") && !mentions(line, "\"compact_boundary\"") { return }
+        try { thread_line(line, mut thread, mut totals, mut counted)? } catch { std.json.Bad { .. } => skip_line() }
+    }
+    for i in 0..thread.requests.len() {
+        if !thread.requests[i].counted { continue }
+        add_request(thread.requests, i, mut totals)
+    }
+}
+
+priv fn thread_line(line: [u8], mut t: Thread, mut totals: Tokens, mut counted: Counted) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let kind = root.str_or("type", "")?
+    if kind == "system" && root.str_or("subtype", "")? == "compact_boundary" {
+        if counted.ids.insert(root.str_or("uuid", "")?) { totals.compactions += 1 }
+        t.held = Held {}
+        t.in_context = Set.new()
+        t.compacted = true
+        return
+    }
+    let .Some(message) = root.opt_field("message")? else { return }
+    if message.kind()? != .Object { return }
+    if kind == "assistant" && message.opt_field("usage")? is .Some(usage) {
+        if usage.kind()? == .Object {
+            let at = seconds(root.str_or("timestamp", "")?)
+            note_request(message, usage, at, mut t, mut counted)?
+        }
+    }
+    let .Some(content) = message.opt_field("content")? else { return }
+    if content.kind()? != .Array { return }
+    let cwd = root.str_or("cwd", "/")?
+    while content.next_elem()? is .Some(block) {
+        if block.kind()? != .Object { continue }
+        let what = block.str_or("type", "")?
+        if what == "tool_use" { note_call(block, cwd, mut t)? }
+        if what == "tool_result" { note_result(block, mut t, mut totals, mut counted)? }
+    }
+}
+
+/// A message's lines repeat its usage, and only the last line has the final output count.
+priv fn note_request(
+    message: std.json.Cursor,
+    usage: std.json.Cursor,
+    at: i64,
+    mut t: Thread,
+    mut counted: Counted,
+) fails { std.json.Bad } {
+    let id = message.str_or("id", "")?
+    let model = message.str_or("model", "")?
+    if id.is_empty() || model == "<synthetic>" { return }
+    if id != t.current {
+        let fresh = counted.ids.insert(id.clone())
+        t.requests.push(Request {
+            model, first: at, last: at, fresh: 0, write_5m: 0, write_1h: 0, cached: 0, output: 0,
+            held: t.held, compacted: t.compacted, counted: fresh,
+        })
+        t.current = move id
+        t.compacted = false
+    }
+    let i = t.requests.len() - 1
+    let write = usage.u64_or("cache_creation_input_tokens", 0)?
+    let hour = 0u64
+    if usage.opt_field("cache_creation")? is .Some(split) {
+        if split.kind()? == .Object { hour = std.num.min(split.u64_or("ephemeral_1h_input_tokens", 0)?, write) }
+    }
+    t.requests[i].last = at
+    t.requests[i].fresh = usage.u64_or("input_tokens", 0)?
+    t.requests[i].cached = usage.u64_or("cache_read_input_tokens", 0)?
+    t.requests[i].write_1h = hour
+    t.requests[i].write_5m = write - hour
+    t.requests[i].output = usage.u64_or("output_tokens", 0)?
+}
+
+priv fn note_call(block: std.json.Cursor, cwd: str, mut t: Thread) fails { std.json.Bad } {
+    let .Some(input) = block.opt_field("input")? else { return }
+    let tool = block.str_or("name", "")?
+    match tool {
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            if input.kind()? != .Object { return }
+            let path = input.str_or("file_path", input.str_or("notebook_path", "")?)?
+            let key = file_key(path, cwd)
+            if t.looked.contains(key) { let _ = t.looked.insert(move key, true) }
+        }
+        _ => {
+            let sources = tool_sources(tool, input, cwd)?
+            if !sources.is_empty() { let _ = t.calls.insert(block.str_or("id", "")?, move sources) }
+        }
+    }
+}
+
+priv fn note_result(
+    block: std.json.Cursor,
+    mut t: Thread,
+    mut totals: Tokens,
+    mut counted: Counted,
+) fails { std.json.Bad } {
+    let call = block.str_or("tool_use_id", "")?
+    let images = 0u64
+    let text = ""
+    if block.opt_field("content")? is .Some(content) { text = result_text(content, mut images)? }
+    let seen = seen_before(text, t.in_context, t.ever)
+    let size = text.len() / 4 + images * IMAGE_TOKENS
+    t.held.tools += size
+    t.held.shown += seen.shown / 4
+    t.held.refetched += seen.refetched / 4
+    if size > LONG_OUTPUT { t.held.long += size - LONG_OUTPUT }
+    t.held.images += images * IMAGE_TOKENS
+    if block.bool_or("is_error", false)? { t.held.errors += size }
+    for line in seen.lines {
+        let _ = t.in_context.insert(line)
+        let _ = t.ever.insert(line)
+    }
+    let count = counted.ids.insert(call.clone())
+    let .Some(sources) = t.calls.lookup(call) else { return }
+    for source in sources {
+        if t.looked.lookup(source.key) is .Some(edited) {
+            if count {
+                // Nearly all of it: a changed line number or footer doesn't make it new.
+                if seen.telling > 0 && seen.shown * 5 >= seen.telling * 4 { totals.relooks.shown += 1 }
+                else if seen.telling > 0 && (seen.shown + seen.refetched) * 5 >= seen.telling * 4 { totals.relooks.compacted += 1 }
+                else if edited { totals.relooks.edited += 1 }
+                else { totals.relooks.other += 1 }
+            }
+        }
+        let _ = t.looked.insert(source.key.clone(), false)
+    }
+}
+
+/// About how many bytes of text a tool result is worth, with an image counted as `IMAGE_TOKENS`.
+pub fn result_size(content: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let images = 0u64
+    let text = result_text(content, mut images)?
+    text.len() + images * IMAGE_TOKENS * 4
+}
+
+/// The text of a tool result, which is a string or a list of blocks. Counts its images.
+priv fn result_text(content: std.json.Cursor, mut images: u64) -> str fails { std.json.Bad } {
+    if content.kind()? == .Str { return content.as_str()? }
+    let out = ""
+    if content.kind()? != .Array { return out }
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if block.kind()? != .Object { continue }
+        match block.str_or("type", "")? {
+            "text" => { out.push(block.str_or("text", "")?); out.push("\n") }
+            "image" => images += 1,
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Bytes of an output's telling lines: all of them, those in context, and those from before a
+/// compaction. `lines` are their hashes.
+priv struct Overlap { telling: u64, shown: u64, refetched: u64, lines: Vec<u64> }
+
+/// Compares an output with earlier ones, line by line. Three telling lines in a row have to match,
+/// so that a stray `import os` doesn't count.
+priv fn seen_before(text: str, in_context: Set<u64>, ever: Set<u64>) -> Overlap {
+    let found = Overlap { telling: 0, shown: 0, refetched: 0, lines: [] }
+    let run = 0u64
+    let shown = 0u64
+    let refetched = 0u64
+    let at = 0u64
+    let bytes = std.bytes.of_str(text)
+    while at <= bytes.len() {
+        let end = if at < bytes.len() { std.bytes.find_byte(bytes, at, bytes.len(), '\n') } else { bytes.len() }
+        let line = telling_part(bytes.view_of()[at..end])
+        at = end + 1
+        if line.len < TELLING_LINE { continue }
+        let hash = std.hash.wyhash(line, 0)
+        found.telling += line.len
+        found.lines.push(hash)
+        let here = in_context.contains(hash)
+        if here || ever.contains(hash) {
+            run += 1
+            if here { shown += line.len } else { refetched += line.len }
+            continue
+        }
+        if run >= 3 { found.shown += shown; found.refetched += refetched }
+        run = 0
+        shown = 0
+        refetched = 0
+    }
+    if run >= 3 { found.shown += shown; found.refetched += refetched }
+    found
+}
+
+/// `line` without the spaces around it or the line number and tab that Read puts first.
+priv fn telling_part(line: [u8]) -> [u8] {
+    let start = 0u64
+    let end = line.len
+    while start < end && line[start] <= ' ' { start += 1 }
+    let digits = start
+    while digits < end && line[digits] >= '0' && line[digits] <= '9' { digits += 1 }
+    if digits > start && digits < end && line[digits] == '\t' { start = digits + 1 }
+    while start < end && line[start] <= ' ' { start += 1 }
+    while end > start && line[end - 1] <= ' ' { end -= 1 }
+    line[start..end]
+}
+
+/// Seconds since 1970, or 0 when `at` isn't a time.
+priv fn seconds(at: str) -> i64 {
+    let time = std.time.parse_rfc3339(at) catch { std.Malformed { .. } => return 0 }
+    time.ns / 1000000000
+}
+
+priv fn add_request(requests: Vec<Request>, i: u64, mut totals: Tokens) {
+    let context = requests[i].context()
+    let .Some(price) = price_of(requests[i].model, context) else { totals.unpriced += 1; return }
+    let write = requests[i].write_5m * price.input * 5 / 4 + requests[i].write_1h * price.input * 2
+    let cached = requests[i].cached * price.cached
+    let fresh = requests[i].fresh * price.input
+    totals.requests += 1
+    totals.context += context
+    totals.write_cost += write
+    totals.cached_cost += cached
+    totals.fresh_cost += fresh
+    totals.output_cost += requests[i].output * price.input * 5
+    if context == 0 { return }
+    let sent = write + cached + fresh
+    let held = requests[i].held
+    totals.held_cost.tools += share_of(sent, held.tools, context)
+    totals.held_cost.shown += share_of(sent, held.shown, context)
+    totals.held_cost.refetched += share_of(sent, held.refetched, context)
+    totals.held_cost.long += share_of(sent, held.long, context)
+    totals.held_cost.images += share_of(sent, held.images, context)
+    totals.held_cost.errors += share_of(sent, held.errors, context)
+    if context > LARGE_CONTEXT {
+        totals.large_requests += 1
+        totals.large_cost += share_of(sent, context - LARGE_CONTEXT, context)
+    }
+    if i == 0 || requests[i].compacted { return }
+    // What the previous request had sent, and this one had to save to the cache again.
+    let kept = std.num.min(requests[i - 1].context(), context)
+    if kept < requests[i].cached + REBUILD { return }
+    let lost = kept - requests[i].cached
+    let written = requests[i].write_5m + requests[i].write_1h
+    if written == 0 { return }
+    let again = share_of(write, std.num.min(lost, written), written)
+    let extra = again - std.num.min(again, lost * price.cached)
+    if requests[i].model != requests[i - 1].model {
+        totals.switches += 1
+        totals.switch_tokens += lost
+        totals.switch_cost += extra
+    } else if requests[i].first - requests[i - 1].last >= BREAK_SECONDS {
+        totals.breaks += 1
+        totals.break_tokens += lost
+        totals.break_cost += extra
+    }
+}
+
+/// `part / whole` of `cost`. The estimate of `part` can run over, so it stops at all of it.
+priv fn share_of(cost: u64, part: u64, whole: u64) -> u64 {
+    // Divided first in thousands, so that a large cost times a large part still fits.
+    cost / 1000 * std.num.min(part, whole) / whole * 1000
+}
+
+priv fn cell(part: u64, whole: u64) -> str { pad_left("${percent(part, whole)}%", 5) }
+
+/// The token section of the report. Without `share`, it also says what the total cost.
+pub fn Tokens.render(t: Tokens, share: bool) -> str {
+    if t.requests == 0 { return "" }
+    let cost = t.cost()
+    let out = "\nwhere Claude Code's tokens went, as shares of cost at API list prices\n\n"
+    out.push("  Requests     ${grouped(t.requests)}, each sending ${grouped(t.context / t.requests)} tokens of context on average; ${plural(t.compactions, "compaction")}\n")
+    if !share { out.push("  Total        about $$${grouped(cost / 1000000000)} at list prices, which is not what a subscription costs\n") }
+    out.push("  ${cell(t.write_cost, cost)}  saving context to the cache\n")
+    out.push("  ${cell(t.cached_cost, cost)}  reading it back on later requests\n")
+    out.push("  ${cell(t.output_cost, cost)}  writing answers and tool calls\n")
+    out.push("  ${cell(t.fresh_cost, cost)}  input that wasn't cached\n")
+    out.push("\n  What might be saved (these overlap, so don't add them up)\n")
+    out.push("  ${cell(t.break_cost, cost)}  saving the same context again after a break: ${plural(t.breaks, "time")}, ${grouped(t.break_tokens)} tokens\n")
+    out.push("  ${cell(t.switch_cost, cost)}  saving it again after changing model: ${plural(t.switches, "time")}, ${grouped(t.switch_tokens)} tokens\n")
+    out.push("  ${cell(t.large_cost, cost)}  context beyond ${grouped(LARGE_CONTEXT)} tokens, in ${plural(t.large_requests, "request")}\n")
+    out.push("  ${cell(t.held_cost.tools, cost)}  tool output, added and then carried along. Of that:\n")
+    out.push("  ${cell(t.held_cost.long, cost)}    the part of each output beyond ${grouped(LONG_OUTPUT)} tokens\n")
+    out.push("  ${cell(t.held_cost.images, cost)}    images\n")
+    out.push("  ${cell(t.held_cost.shown, cost)}    lines the agent already had in its context\n")
+    out.push("  ${cell(t.held_cost.refetched, cost)}    lines fetched again after a compaction\n")
+    out.push("  ${cell(t.held_cost.errors, cost)}    failed calls\n")
+    let r = t.relooks
+    let all = r.shown + r.compacted + r.edited + r.other
+    if all > 0 {
+        out.push("\n  Looks at a file or page the same conversation had already opened: ${grouped(all)}\n")
+        out.push("  ${cell(r.shown, all)}  the same text, still in its context\n")
+        out.push("  ${cell(r.compacted, all)}  the same text, lost to a compaction\n")
+        out.push("  ${cell(r.edited, all)}  after an edit\n")
+        out.push("  ${cell(r.other, all)}  another part, or changed some other way\n")
+    }
+    if t.unpriced > 0 { out.push("\n  Left out: ${plural(t.unpriced, "request")} to a model marrow has no price for\n") }
+    out
+}
