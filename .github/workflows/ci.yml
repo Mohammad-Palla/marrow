@@ -22,3 +22,5 @@ jobs:
       - run: blood test
       - run: blood build marrow.main -o ./marrow && ./marrow --version && ./marrow audit --share
       - run: sh tests/install_test.sh ./marrow
+      - run: sh tests/capture_test.sh ./marrow
+      - run: sh tests/setup_test.sh ./marrow

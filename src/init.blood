@@ -1,0 +1,144 @@
+/// Adds marrow to an agent's settings, and takes it out again. Only marrow's own entries are
+/// touched: every other member of the file is copied byte for byte.
+namespace marrow
+
+const HOOK_EVENTS: [str; 2] = ["PostToolUse", "PostToolUseFailure"]
+
+/// A shell comment at the end of every hook marrow adds, which is how it's found again.
+const MARK: str = "# added by marrow"
+
+/// `|| true` so that nothing marrow does, a crash included, reaches the agent.
+pub fn hook_command(program: str, agent: Agent) -> str {
+    "'${program.replace("'", "'\\''")}' capture ${agent.label()} || true $MARK"
+}
+
+/// `settings` with marrow's hooks added, replacing any it had.
+pub fn with_hooks(settings: str, agent: Agent, program: str) -> str fails { std.json.Bad } {
+    let clean = without_hooks(settings)?
+    let entry = "{ \"hooks\": [{ \"type\": \"command\", \"command\": ${std.json.encode(hook_command(program, agent))}, \"timeout\": 10 }] }"
+    let hooks = member(clean, "hooks")? ?? "{}"
+    for event in HOOK_EVENTS {
+        // Codex sends failures as PostToolUse.
+        if agent == .Codex && event == "PostToolUseFailure" { continue }
+        let list = member(hooks, event)? ?? "[]"
+        hooks = set_member(hooks, event, append_item(list, entry)?, "    ")?
+    }
+    set_member(clean, "hooks", hooks, "  ")?
+}
+
+/// `settings` without marrow's hooks, and without the lists that leaves empty.
+pub fn without_hooks(settings: str) -> str fails { std.json.Bad } {
+    if !settings.contains(MARK) { return if settings.trim().is_empty() { "{}\n" } else { settings.clone() } }
+    let .Some(hooks) = member(settings, "hooks")? else { return settings.clone() }
+    let kept = "{}"
+    let root = std.json.Cursor.new(hooks)
+    while root.next_field()? is .Some(field) {
+        let name = field_name(field)
+        let raw = raw_text(field.value)?
+        if field.value.kind()? != .Array || !raw.contains(MARK) { kept = set_member(kept, name, raw, "    ")?; continue }
+        let items = "[]"
+        let left = 0u64
+        let list = std.json.Cursor.new(raw)
+        while list.next_elem()? is .Some(item) {
+            let text = raw_text(item)?
+            if !text.contains(MARK) { items = append_item(items, text)?; left += 1 }
+        }
+        if left > 0 { kept = set_member(kept, name, items, "    ")? }
+    }
+    if kept == "{}" { drop_member(settings, "hooks")? } else { set_member(settings, "hooks", kept, "  ")? }
+}
+
+priv fn field_name(field: std.json.Field) -> str { std.text.from_utf8_slice(field.key_raw) ?? "" }
+
+/// The raw text of an object's member.
+priv fn member(object: str, name: str) -> Option<str> fails { std.json.Bad } {
+    match std.json.Cursor.new(object).opt_field(name)? {
+        .Some(value) => .Some(raw_text(value)?),
+        .None => .None,
+    }
+}
+
+/// `object` with `name` set to the raw JSON `value`. Other members keep their text and order.
+priv fn set_member(object: str, name: str, value: str, indent: str) -> str fails { std.json.Bad } {
+    rebuilt(object, name, .Some(value.clone()), indent)?
+}
+
+priv fn drop_member(object: str, name: str) -> str fails { std.json.Bad } { rebuilt(object, name, .None, "  ")? }
+
+priv fn rebuilt(object: str, name: str, value: Option<str>, indent: str) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let done = false
+    let root = std.json.Cursor.new(object)
+    if root.kind()? != .Object { fail std.json.Bad { expected: "an object", at: 0, found: .Other } }
+    while root.next_field()? is .Some(field) {
+        let key = field_name(field)
+        if key != name { parts.push("$indent\"$key\": ${raw_text(field.value)?}"); continue }
+        done = true
+        if value is .Some(text) { parts.push("$indent\"$key\": $text") }
+    }
+    if !done { if value is .Some(text) { parts.push("$indent\"$name\": $text") } }
+    if parts.is_empty() { return "{}" }
+    let close = if indent == "  " { "}\n" } else { "  }" }
+    "{\n${std.text.join(parts, ",\n")}\n$close"
+}
+
+priv fn append_item(list: str, item: str) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let root = std.json.Cursor.new(list)
+    while root.next_elem()? is .Some(each) { parts.push("      ${raw_text(each)?}") }
+    parts.push("      $item")
+    "[\n${std.text.join(parts, ",\n")}\n    ]"
+}
+
+/// One file `init` changed: what it held before, and what marrow wrote.
+pub struct Change { pub path: str, pub before: Option<str>, pub after: str }
+
+priv fn backup(home: Home, agent: Agent, which: str) -> str {
+    std.path.join(home.root, "${agent.label()}-settings.$which")
+}
+
+/// The change `init` would make to `path`.
+pub fn plan_hooks(path: str, agent: Agent, program: str) -> Change needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let before: Option<str> = if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+    let after = with_hooks(before ?? "{}", agent, program)?
+    Change { path: path.clone(), before, after }
+}
+
+/// Writes the change. The file from before marrow is kept, so `uninstall` can put it back exactly.
+pub fn apply_hooks(home: Home, agent: Agent, change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    home.prepare()?
+    let before = change.before.clone() ?? ""
+    // On a second `init`, the file already has marrow's hooks and the first copy is the one to keep.
+    if !before.contains(MARK) { write_private(backup(home, agent, "before"), before)? }
+    write_through(change.path, change.after)?
+    write_private(backup(home, agent, "after"), change.after)?
+}
+
+/// Takes marrow's hooks out of `path`. Unchanged since `init`, the file gets its old bytes back.
+/// Changed, it loses only marrow's entries. A file `init` made is deleted.
+pub fn remove_hooks(home: Home, agent: Agent, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !(std.sys.Fs.exists(path)?) { return false }
+    let now = std.sys.Fs.read_text(path)?
+    if !now.contains(MARK) { return false }
+    let wrote = std.sys.Fs.read_text(backup(home, agent, "after")) ?? ""
+    let before = std.sys.Fs.read_text(backup(home, agent, "before")) ?? ""
+    let clean = if now == wrote { move before } else { without_hooks(now)? }
+    if clean.is_empty() { std.sys.Fs.remove(path)? } else { write_through(path, clean)? }
+    for which in ["before", "after"] {
+        if std.sys.Fs.exists(backup(home, agent, which))? { std.sys.Fs.remove(backup(home, agent, which))? }
+    }
+    true
+}
+
+/// Writes in place, so that settings kept elsewhere and linked here stay linked.
+priv fn write_through(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}

@@ -1,0 +1,38 @@
+/// Works out, when asked, whether a recorded result still holds. The answer is never stored.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum Standing {
+    /// Everything the result depended on is the same. It doesn't say the result was right.
+    Valid,
+    /// Something it depended on has changed or is gone.
+    Stale,
+    /// marrow can't tell.
+    Recheck,
+}
+
+pub fn Standing.label(s: Standing) -> str {
+    match s { .Valid => "VALID", .Stale => "STALE", .Recheck => "RECHECK" }
+}
+
+/// How a result stands, and the reason in a few words.
+pub struct Verdict { pub standing: Standing, pub why: str }
+
+pub fn verify(event: Execution) -> Verdict needs { std.sys.Fs } {
+    if event.ok == .Some(false) { return Verdict { standing: .Recheck, why: "it failed" } }
+    if event.class == .Other { return Verdict { standing: .Recheck, why: "it may have changed something, so its result is history only" } }
+    for e in event.evidence {
+        if e.kind != .File { continue }
+        let name = short_key(local_path(e.key, event.project), "")
+        if e.hash.is_empty() { return Verdict { standing: .Recheck, why: "no hash of $name was taken" } }
+        let now = file_hash(e.key)
+        if now.is_empty() { return Verdict { standing: .Stale, why: "$name is gone or can't be read" } }
+        if now != e.hash { return Verdict { standing: .Stale, why: "$name has changed" } }
+    }
+    for e in event.evidence {
+        if e.kind == .Url { return Verdict { standing: .Recheck, why: "a page can change without notice" } }
+    }
+    if event.class == .Check { return Verdict { standing: .Recheck, why: "marrow doesn't track what a check depends on yet" } }
+    if !event.covered && event.class == .Read { return Verdict { standing: .Recheck, why: "it may depend on files marrow didn't record" } }
+    Verdict { standing: .Valid, why: "nothing it read has changed" }
+}

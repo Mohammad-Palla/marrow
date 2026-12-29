@@ -1,0 +1,172 @@
+/// Sorts tool calls by what they do. Only a call known to be read-only is ever offered for reuse,
+/// so anything unfamiliar is `Other`.
+namespace marrow
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Class {
+    /// Changes nothing: a file read, a search, a fetched page.
+    Read,
+    /// Runs tests, a build, a linter or a type checker.
+    Check,
+    /// Changes files through the agent's own edit tool.
+    Edit,
+    /// Everything else: installs, deployments, git commits, unknown commands and tools.
+    Other,
+}
+
+pub fn Class.label(c: Class) -> str {
+    match c { .Read => "read", .Check => "check", .Edit => "edit", .Other => "other" }
+}
+
+pub fn class_of_tool(tool: str, command: str) -> Class {
+    match tool {
+        "Read" | "NotebookRead" | "Grep" | "Glob" | "LS" | "WebFetch" | "WebSearch" => .Read,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => .Edit,
+        "Bash" | "exec_command" => class_of_command(command),
+        _ => .Other,
+    }
+}
+
+/// Programs that only read, whatever their arguments, once `is_plain` has passed.
+const READERS: [str; 20] = [
+    "cat", "head", "tail", "wc", "nl", "grep", "egrep", "fgrep", "rg", "ls", "pwd", "file", "stat", "du", "df", "jq", "cut", "tr", "diff", "which",
+]
+
+pub fn class_of_command(command: str) -> Class {
+    let words = shell_words(command)
+    if words.is_empty() { return .Other }
+    let reads = is_plain(command)
+    let checks = false
+    let i = 0u64
+    while i < words.len() {
+        let end = i + 1
+        while end < words.len() && !words[end].starts { end += 1 }
+        let program = words[i].text.clone()
+        let first = if i + 1 < end { words[i + 1].text.clone() } else { "" }
+        let second = if i + 2 < end { words[i + 2].text.clone() } else { "" }
+        if is_check(program, first, second) { checks = true }
+        if reads && !segment_reads(words, i, end) { reads = false }
+        i = end
+    }
+    if reads { .Read } else if checks { .Check } else { .Other }
+}
+
+/// Whether a command is free of ways to run or write something that its words don't show.
+priv fn is_plain(command: str) -> bool {
+    !command.contains("$(") && !command.contains("`") && !command.contains("<(") && !command.contains(">(") && !command.contains("<<")
+}
+
+priv fn segment_reads(words: Vec<Word>, from: u64, end: u64) -> bool {
+    let program = words[from].text.clone()
+    for i in from + 1..end {
+        let text = words[i].text.clone()
+        if words[i].output && text != "/dev/null" && text != "1" && text != "2" { return false }
+        // These write a file or start a program, in one reader or another.
+        if text.starts_with("--output") || text.starts_with("--pre") || text.starts_with("--ext-diff") { return false }
+    }
+    match program {
+        "cd" | "echo" | "printf" | "true" => true,
+        "sed" => sed_reads(words, from, end),
+        "find" => {
+            for i in from + 1..end {
+                let text = words[i].text.clone()
+                if text.starts_with("-exec") || text.starts_with("-ok") || text == "-delete" || text.starts_with("-fprint") || text.starts_with("-fls") { return false }
+            }
+            true
+        }
+        "git" => {
+            if from + 1 >= end { return false }
+            match words[from + 1].text.clone() {
+                "status" | "log" | "diff" | "show" | "blame" | "ls-files" | "rev-parse" | "grep" => true,
+                _ => false,
+            }
+        }
+        _ => {
+            for reader in READERS {
+                if program == reader { return true }
+            }
+            false
+        }
+    }
+}
+
+/// `sed -n '1,40p' file` reads. `-i` edits, and a script can hold `w` and `e`, so the script must
+/// be line numbers and `p`.
+priv fn sed_reads(words: Vec<Word>, from: u64, end: u64) -> bool {
+    if from + 2 >= end || words[from + 1].text != "-n" { return false }
+    if !is_print_script(words[from + 2].text) { return false }
+    for i in from + 3..end {
+        if words[i].text.starts_with("-") { return false }
+    }
+    true
+}
+
+priv fn is_print_script(script: str) -> bool {
+    if script.is_empty() { return false }
+    for i in 0..script.len() {
+        let b = script.byte(i)
+        if !((b >= '0' && b <= '9') || b == ',' || b == '$' || b == 'p' || b == ';' || b == ' ') { return false }
+    }
+    true
+}
+
+priv fn is_check(program: str, first: str, second: str) -> bool {
+    match program {
+        "pytest" | "jest" | "vitest" | "tsc" | "eslint" | "ruff" | "mypy" | "pyright" | "tox" | "nox" | "ctest" | "make" | "gradle" | "./gradlew" | "mvn" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => is_check_script(if first == "run" { second } else { first }),
+        "npx" | "bunx" => is_check(first, second, ""),
+        "cargo" => first == "test" || first == "build" || first == "check" || first == "clippy" || first == "nextest",
+        "go" => first == "test" || first == "build" || first == "vet",
+        "blood" => first == "test" || first == "check" || first == "lint" || first == "build",
+        "python" | "python3" => first == "-m" && (second == "pytest" || second == "unittest" || second == "mypy"),
+        "uv" | "poetry" => first == "run" && is_check(second, "", ""),
+        _ => false,
+    }
+}
+
+priv fn is_check_script(name: str) -> bool {
+    name == "t" || name.starts_with("test") || name.starts_with("build") || name.starts_with("lint") || name.starts_with("check") || name.starts_with("type")
+}
+
+/// Whether a check's exit code may be hidden, as `npm test | tail` hides the exit code of `npm`.
+pub fn hides_exit_code(command: str) -> bool {
+    let i = 0u64
+    while i < command.len() {
+        let b = command.byte(i)
+        if b == '\'' || b == '"' { i = closing_quote(command, i + 1, b) + 1; continue }
+        // `a | b`, `a ; b` and `a || b` can all end well when `a` failed. `a && b` can't.
+        if b == '|' || b == ';' || b == '\n' { return !command[i..].trim().is_empty() && command[i..].trim() != ";" }
+        i = next_boundary(command, i + 1)
+    }
+    false
+}
+
+/// Whether `sources` are everything a shell read depends on. A directory, a pattern or a file with
+/// no known extension isn't among the sources, so a match on them alone would prove nothing.
+pub fn names_all_sources(command: str) -> bool {
+    let program = ""
+    let scripts = 0u64
+    for word in shell_words(command) {
+        if word.starts {
+            program = word.text.clone()
+            scripts = 0
+            match program {
+                "cat" | "head" | "tail" | "wc" | "nl" | "sed" => (),
+                _ => return false,
+            }
+            continue
+        }
+        if word.output || word.text.starts_with("-") || is_count(word.text) { continue }
+        if program == "sed" && scripts == 0 { scripts = 1; continue }
+        if !looks_like_file(word.text) { return false }
+    }
+    true
+}
+
+priv fn is_count(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}

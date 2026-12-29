@@ -1,0 +1,54 @@
+namespace marrow
+
+const BIN: str = "/home/ana/my tools/marrow"
+
+const SETTINGS: str = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PostToolUse\": [\n      {\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"prettier --write\"}]}\n    ],\n    \"Stop\": [{\"hooks\": [{\"type\":\"command\",\"command\":\"say done\"}]}]\n  },\n  \"numbers\": 1.50,\n  \"emoji\": \"\\u2713 é\"\n}\n"
+
+test "adding hooks keeps every setting, and adding twice changes nothing" {
+    for agent in [Agent.Claude, Agent.Codex] {
+        let once = with_hooks(SETTINGS, agent, BIN)?
+        let _ = std.json.Value.parse(once)?
+        for kept in ["\"model\": \"opus\"", "prettier --write", "say done", "1.50", "\\u2713 é", "'/home/ana/my tools/marrow' capture ${agent.label()} || true"] {
+            assert once.contains(kept)
+        }
+        assert with_hooks(once, agent, BIN)? == once
+        assert once.contains("PostToolUseFailure") == (agent == .Claude)
+    }
+}
+
+test "removing hooks leaves the same settings as before" {
+    let clean = without_hooks(with_hooks(SETTINGS, .Claude, BIN)?)?
+    assert !clean.contains(MARK)
+    assert std.json.Value.parse(clean)? == std.json.Value.parse(SETTINGS)?
+    let bare = without_hooks(with_hooks("{\"a\": 1}", .Claude, BIN)?)?
+    assert std.json.Value.parse(bare)? == std.json.Value.parse("{\"a\": 1}")?
+}
+
+test "settings that aren't a JSON object are refused" {
+    for text in ["[]", "{ // comment\n}", "{\"a\":", "7"] { assert (try with_hooks(text, .Claude, BIN)).is_err() }
+    let _ = std.json.Value.parse(with_hooks("", .Claude, BIN)?)?
+}
+
+test "uninstall restores the file's exact bytes, or keeps later edits" {
+    provide { std.sys.MemFs } {
+        let home = Home { root: "/data/marrow" }
+        std.sys.Fs.make_dir_all("/h")?
+        let path = "/h/settings.json"
+        std.sys.write_text(path, SETTINGS)?
+        apply_hooks(home, .Claude, plan_hooks(path, .Claude, BIN)?)?
+        apply_hooks(home, .Claude, plan_hooks(path, .Claude, BIN)?)?
+        assert std.sys.Fs.read_text(path)?.contains(MARK)
+        assert remove_hooks(home, .Claude, path)? && std.sys.Fs.read_text(path)? == SETTINGS
+        assert !(remove_hooks(home, .Claude, path)?)
+
+        apply_hooks(home, .Claude, plan_hooks(path, .Claude, BIN)?)?
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("opus", "sonnet"))?
+        assert remove_hooks(home, .Claude, path)?
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("sonnet") && !after.contains(MARK) && after.contains("say done")
+
+        // A file that init made goes away again.
+        apply_hooks(home, .Codex, plan_hooks("/h/hooks.json", .Codex, BIN)?)?
+        assert remove_hooks(home, .Codex, "/h/hooks.json")? && !(std.sys.Fs.exists("/h/hooks.json")?)
+    }
+}

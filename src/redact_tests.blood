@@ -1,0 +1,28 @@
+namespace marrow
+
+test "secrets are removed in the shapes they come in" {
+    let secret = "Zq8kWv3nPx7Rt2Ym5Lc9"
+    for text in [
+        "API_KEY=$secret", "export DB_PASSWORD='$secret'", "{\"client_secret\": \"$secret\"}", "password: $secret",
+        "curl -H 'Authorization: Bearer $secret' https://x.dev", "curl -H \"X-Api-Key: $secret\"", "deploy --token $secret now",
+        "postgres://app:$secret@db.local/x", "sk-proj-$secret", "found ghp_$secret in log", "https://x.dev/?access_token=$secret&page=2",
+        "-----BEGIN RSA PRIVATE KEY-----\n$secret\n-----END RSA PRIVATE KEY-----\nafter", "npm_$secret", "Set-Cookie: $secret",
+        "https://hooks.dev/T0/xoxb-$secret", "AWS_SECRET_ACCESS_KEY = $secret",
+    ] {
+        assert !redact(text).contains(secret)
+        assert redact(text).contains(REDACTED)
+    }
+}
+
+test "ordinary text is left alone" {
+    for text in [
+        "retries stay at 4", "the token expires after 15 min", "commit 916ee1d2c4b8", "src/auth.ts:42: const x = 1",
+        "used 1,204 tokens: fine", "a\nb\n", "naïve café ✓", "npm test -- --watch=false", "https://example.com/a?b=c",
+    ] { assert redact(text) == text }
+    assert redact("password=abc123\nnext line").ends_with("\nnext line")
+}
+
+test "files that hold secrets are recognized" {
+    for path in [".env", "/r/.env.local", "/r/key.pem", "~/.ssh/id_rsa", "credentials.json", "/h/.codex/auth.json"] { assert is_secret_file(path) }
+    for path in [".env.example", "src/auth.ts", "monkey.ts", "keys.md"] { assert !is_secret_file(path) }
+}

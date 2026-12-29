@@ -4,9 +4,54 @@
 
 marrow is a local, open-source tool for people who use more than one AI coding agent, or more than one session of the same one. It is one small binary written in [Blood](https://blood-lang.org). No account, API key, background service or network access.
 
-> **Status: early.** Only `marrow audit` works today. It shows what your agents re-read and where their tokens went, using history already on your computer. The rest is described under [What comes next](#what-comes-next).
+> **Status: early.** Today marrow records what your agents run and lets the next one look it up, with a check of whether each result still holds. It also has an audit of where tokens go. Restoring a whole task is [next](#what-comes-next).
 
-## Try the audit
+## Share history between agents
+
+```sh
+marrow init      # shows every change it would make, then asks
+```
+
+This adds a hook that runs after every tool call, and an MCP server, to Claude Code and Codex. Start a new session, and check it with `marrow doctor`. Codex also asks you to approve the hook once, with `/hooks`.
+
+From then on, each agent can ask what earlier ones did in the same repository. So can you:
+
+```text
+$ marrow log
+67202b00a0b0  5 min ago    codex   other  -        git push origin main  (ok)
+9cad80b1da95  12 min ago   claude  edit   -        src/session.ts  (ok)
+33f89bfb2ef9  14 min ago   claude  check  RECHECK  npm test 2>&1 | tail -5  (ok, exit code may be hidden)
+e2eabb7f9f31  20 min ago   claude  read   VALID    sed -n 1,80p src/auth.ts  (ok)
+02de5e5e0390  21 min ago   claude  read   STALE    src/session.ts  (ok)
+```
+
+| | Meaning |
+| --- | --- |
+| VALID | Every file the result came from has the same content as then. It doesn't mean that a conclusion drawn from it was right. |
+| STALE | One of those files has changed or is gone. |
+| RECHECK | marrow can't tell. This covers web pages, searches across a folder, failed calls and, for now, every test and build. |
+| - | The call may have changed something, so it is listed as history only. |
+
+marrow never runs an old command again, and never stops or changes an agent's tool call.
+
+| Command | What it does |
+| --- | --- |
+| `marrow log`, `marrow search WORDS` | List what agents did in this repository |
+| `marrow show ID`, `marrow forget ID` | Show one event with its output, or delete it |
+| `marrow doctor` | Check that hooks are set up and recording |
+| `marrow uninstall` | Take the hooks and MCP server out again |
+
+Agents get two MCP tools: `execution_find` to search the record, and `execution_record` for agents that have no hooks.
+
+### What is stored, and where
+
+- The record is kept in `~/.local/share/marrow` on your computer, readable only by your user. Delete that folder to erase it all.
+- marrow sends nothing anywhere. When an agent looks something up, though, the result becomes part of its conversation and goes to that agent's provider, so Codex can see what Claude Code ran and the other way round.
+- **Stored:** each command, path or URL, whether it worked, a hash of the files it read, and what it printed (up to 64 KB, for 30 days).
+- **Not stored:** what agents read with their file-reading tool or wrote with their edit tool, and the output of anything that touches `.env`, key files and similar.
+- Text that looks like a password, token or private key is removed before anything is written. **No filter catches every secret**, so treat the folder as you would your shell history.
+
+## See where your tokens went
 
 ```sh
 marrow audit
@@ -76,7 +121,7 @@ That is one developer's laptop. Re-reading across sessions was rare (3%). Most o
 curl -fsSL https://raw.githubusercontent.com/Mohammad-Palla/marrow/main/install.sh | sh
 ```
 
-This puts one file in `~/.local/bin` after checking its SHA-256. It doesn't use `sudo` or edit your shell or agent settings. There are builds for Linux (x86-64 and arm64, glibc 2.35 or newer) and macOS on Apple Silicon. To remove marrow, delete `~/.local/bin/marrow`.
+This puts one file in `~/.local/bin` after checking its SHA-256. It doesn't use `sudo` or edit your shell or agent settings. There are builds for Linux (x86-64 and arm64, glibc 2.35 or newer) and macOS on Apple Silicon. To remove marrow, run `marrow uninstall`, then delete `~/.local/bin/marrow`.
 
 To build it yourself, you need [Blood 0.0.26](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer:
 
@@ -88,7 +133,7 @@ blood build marrow.main -o ./marrow
 
 ## What comes next
 
-marrow will keep a local record of what your agents did, and check it against the code before the next agent relies on it:
+The next version will turn the record into something an agent can continue from:
 
 ```text
 $ marrow restore                                              (planned, not working yet)
@@ -102,17 +147,14 @@ CHECKS    npm run lint     exit 0, VALID (nothing changed since)
 SAID      "refresh works, logout is left"   agent's claim, not checked
 ```
 
-VALID will mean that the evidence hasn't changed, not that a conclusion is right.
-
 In order:
 
-1. **Execution history:** what each agent ran and what came back, shared between Claude Code and Codex.
-2. **Verified checkpoints:** the state of a task, built from what the agent did rather than from a summary it wrote.
-3. **Memory:** findings, decisions and your own instructions, each linked to its evidence.
-4. **Conflicts:** a finding is flagged when something it rests on changes, or when two findings disagree.
-5. **Coordination:** agents see what the others are working on.
+1. **Verified checkpoints:** the state of a task, built from what the agent did rather than from a summary it wrote.
+2. **Memory:** findings, decisions and your own instructions, each linked to its evidence.
+3. **Conflicts:** a finding is flagged when something it rests on changes, or when two findings disagree.
+4. **Coordination:** agents see what the others are working on.
 
-After step 2 we'll compare finishing half-done tasks with marrow, with a written summary, and with nothing, and publish the results either way.
+After step 1 we'll compare finishing half-done tasks with marrow, with a written summary, and with nothing, and publish the results either way.
 
 Related projects include [ClickHouse Loom](https://github.com/ClickHouse/loom), [Kage](https://github.com/kage-core/Kage), [MemHouse](https://github.com/memhousehq/memhouse), [AgentCheckpoint](https://github.com/hwl668/Agentcheckpoint) and [MemTrace](https://github.com/Homy-Xu/MemTrace).
 
@@ -120,7 +162,9 @@ Not planned: a hosted service, a dashboard, or running old commands again for yo
 
 ## Why Blood?
 
-A hook runs on every tool call, so it has to be fast. In our tests, starting the program and looking up a finding in a 64 MB database took 2.2 ms at the 95th percentile on a laptop i3. Blood is early pre-alpha, so marrow pins its version. Its record will be plain text, with a normal SQLite file as an index that can be rebuilt from it.
+A hook runs on every tool call, so it has to be fast. Recording one takes about 1 ms on a laptop i3 (1.5 ms at the 95th percentile), and searching 10,000 events takes about 20 ms.
+
+Blood is early pre-alpha, so marrow pins its version and doesn't trust it with a database. The record is plain text, one JSON line per event, that you can read without marrow.
 
 ## Contributing
 

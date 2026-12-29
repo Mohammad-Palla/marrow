@@ -1,0 +1,26 @@
+{
+ "session_id": "s1",
+ "transcript_path": "/home/ana/.claude/projects/-repo/s1.jsonl",
+ "cwd": "/repo",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PostToolUse",
+ "tool_name": "Read",
+ "tool_input": {
+  "file_path": "/repo/settings.txt"
+ },
+ "tool_response": {
+  "type": "text",
+  "file": {
+   "filePath": "/repo/settings.txt",
+   "content": "retries = 4\n",
+   "numLines": 2,
+   "startLine": 1,
+   "totalLines": 2
+  }
+ },
+ "tool_use_id": "toolu_01GRc59wwtjk95mnDb9qJqhW",
+ "duration_ms": 4
+}

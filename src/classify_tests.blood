@@ -1,0 +1,31 @@
+namespace marrow
+
+test "only plainly read-only commands are reads" {
+    for command in [
+        "cat src/a.ts", "sed -n '1,40p' src/a.ts", "grep -rn 'x' src | head -5", "git log --oneline -3",
+        "cd /r && ls -la 2>/dev/null", "find . -name '*.ts'", "git diff HEAD~1 -- a.ts", "echo '==' ; cat a.md",
+    ] { assert class_of_command(command) == .Read }
+    for command in [
+        "sed -i 's/a/b/' a.ts", "sed -n 'w out.txt' a.ts", "cat a.ts > b.ts", "find . -delete", "find . -exec rm {} +",
+        "git push", "git commit -m x", "git -c core.pager=x log", "cat $$(rm -rf x)", "rm a.ts", "curl https://example.com",
+        "cat a.ts | xargs rm", "rg --pre ./run.sh x", "git diff --output=x", "npm install", "", "FOO=1 cat a.ts",
+        "cat a.ts | tee b.ts", "cat <<EOF > a.ts\nx\nEOF", "awk '{system(\"x\")}' a.ts", "ls; ./deploy.sh",
+    ] { assert class_of_command(command) != .Read }
+}
+
+test "tests, builds and linters are checks" {
+    for command in ["npm test", "npm run build", "pnpm run test:unit", "cargo test -q", "npx vitest run", "python3 -m pytest -q", "cd app && go vet ./...", "npm test 2>&1 | tail -5"] {
+        assert class_of_command(command) == .Check
+    }
+    for command in ["npm install", "cargo publish", "npm run deploy", "go run main.go"] { assert class_of_command(command) == .Other }
+}
+
+test "a pipe or a later command can hide a failure" {
+    assert hides_exit_code("npm test | tail -5") && hides_exit_code("npm test; echo done") && hides_exit_code("npm test || true")
+    assert !hides_exit_code("npm test") && !hides_exit_code("cd app && npm test") && !hides_exit_code("npm test -- -t 'a | b'") && !hides_exit_code("npm test;")
+}
+
+test "a read only counts as covered when every argument is a known file" {
+    assert names_all_sources("cat a.ts b.md") && names_all_sources("sed -n 1,5p a.ts") && names_all_sources("head -n 20 a.ts")
+    assert !names_all_sources("cat a.ts Makefile") && !names_all_sources("grep -rn x src") && !names_all_sources("ls") && !names_all_sources("cat src/*.ts")
+}

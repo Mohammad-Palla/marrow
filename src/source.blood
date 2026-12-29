@@ -2,7 +2,7 @@
 /// command reached them.
 namespace marrow
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum SourceKind { File, Url }
 
 /// A file (absolute, normalized path) or a URL (no fragment, no trailing slash).

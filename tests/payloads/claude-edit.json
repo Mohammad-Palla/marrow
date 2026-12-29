@@ -1,0 +1,39 @@
+{
+ "session_id": "s1",
+ "transcript_path": "/home/ana/.claude/projects/-repo/s1.jsonl",
+ "cwd": "/repo",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PostToolUse",
+ "tool_name": "Edit",
+ "tool_input": {
+  "file_path": "/repo/app.js",
+  "old_string": "export const x = 1\n",
+  "new_string": "export const x = 1\n// appended comment\n",
+  "replace_all": false
+ },
+ "tool_response": {
+  "filePath": "/repo/app.js",
+  "oldString": "export const x = 1\n",
+  "newString": "export const x = 1\n// appended comment\n",
+  "originalFile": "export const x = 1\n",
+  "structuredPatch": [
+   {
+    "oldStart": 1,
+    "oldLines": 1,
+    "newStart": 1,
+    "newLines": 2,
+    "lines": [
+     " export const x = 1",
+     "+// appended comment"
+    ]
+   }
+  ],
+  "userModified": false,
+  "replaceAll": false
+ },
+ "tool_use_id": "toolu_01Wo2udefCbk1A19MqPH6LEt",
+ "duration_ms": 10
+}

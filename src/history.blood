@@ -1,0 +1,75 @@
+/// Looking back through the record: listing it, searching it, and showing one event.
+namespace marrow
+
+/// The newest events that hold every word of `query`, newest first. An empty query matches all.
+pub fn find_events(events: Vec<Execution>, query: str, limit: u64) -> Vec<Execution> {
+    let words: Vec<str> = []
+    let lower = std.text.ascii_lower_str(query)
+    for word in lower.split(" ") { if !word.trim().is_empty() { words.push(word.trim().clone()) } }
+    let found: Vec<Execution> = []
+    let i = events.len()
+    while i > 0 && found.len() < limit {
+        i -= 1
+        let text = "${events[i].tool} ${events[i].input} ${events[i].agent} ${events[i].class.label()}"
+        for e in events[i].evidence { text.push(" "); text.push(e.key) }
+        let all = std.text.ascii_lower_str(text)
+        let matches = true
+        for word in words { if !all.contains(word) { matches = false } }
+        if matches { found.push(events[i].clone()) }
+    }
+    found
+}
+
+/// `3 min ago`, from milliseconds.
+pub fn ago(at: u64, now: u64) -> str {
+    let minutes = if now > at { (now - at) / 60000 } else { 0 }
+    if minutes < 1 { "just now" }
+    else if minutes < 60 { "$minutes min ago" }
+    else if minutes < 48 * 60 { "${minutes / 60} h ago" }
+    else { "${minutes / 1440} days ago" }
+}
+
+/// One line per event, for a person.
+pub fn event_line(event: Execution, now: u64, verdict: Verdict) -> str {
+    let outcome = match event.ok { .Some(true) => "ok", .Some(false) => "failed", .None => "?" }
+    let hidden = if event.exit_hidden { ", exit code may be hidden" } else { "" }
+    let standing = match event.class { .Read | .Check => verdict.standing.label(), _ => "-" }
+    "${event.id}  ${padded(ago(event.at, now), 11)}  ${padded(event.agent, 6)}  ${padded(event.class.label(), 5)}  ${padded(standing, 7)}  ${one_line(local_path(event.input, event.project), 100)}  ($outcome$hidden)\n"
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// `path` as seen from the project's folder, when it's inside it.
+pub fn local_path(path: str, project: str) -> str {
+    let folder = "$project/"
+    if path.starts_with(folder) && path.len() > folder.len() { path[folder.len()..].clone() } else { path.clone() }
+}
+
+/// The first line of `text`, without control characters, at most about `most` bytes.
+pub fn one_line(text: str, most: u64) -> str {
+    let end = text.find("\n") ?? text.len()
+    let cut = end < text.len() || end > most
+    let last = if end > most { text.floor_char_boundary(most) } else { end }
+    let shown = short_key(text[0..last], "")
+    if cut { "$shown ..." } else { shown }
+}
+
+/// One event in full, with its stored output if there is one.
+pub fn event_text(home: Home, event: Execution, now: u64, max_output: u64) -> str needs { std.sys.Fs } {
+    let verdict = verify(event)
+    let out = event_line(event, now, verdict)
+    if event.class == .Read || event.class == .Check { out.push("  ${verdict.standing.label()}: ${verdict.why}\n") }
+    for e in event.evidence { out.push("  from ${short_key(local_path(e.key, event.project), "")}\n") }
+    if event.output.is_empty() { return out }
+    let text = std.sys.Fs.read_text(home.blob(event.output)) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { out.push("  (its output was deleted)\n"); return out }
+    }
+    out.push("  output, ${grouped(event.output_bytes)} bytes:\n")
+    out.push(shorten(text, max_output))
+    out.push("\n")
+    out
+}

@@ -2,23 +2,71 @@ namespace marrow
 
 /// Shows AI coding agents what earlier agents learned about a file or page, and whether it still holds.
 @derive(cli.Command)
-@cli.Command(name: "marrow", version: "0.1.2")
+@cli.Command(name: "marrow", version: "0.2.0-dev")
 pub enum Command {
     /// Show how often your agents re-read what an earlier session had read. Changes nothing.
     Audit {
         @cli.Command(help: "Print totals only, with no paths or URLs")
         share: bool,
     },
+    /// Add marrow to Claude Code and Codex. Shows the changes and asks first.
+    Init {
+        @cli.Command(help: "Don't ask")
+        yes: bool,
+    },
+    /// Take marrow out of Claude Code and Codex again. Keeps the record.
+    Uninstall,
+    /// Check that marrow is set up and recording.
+    Doctor,
+    /// Serve the MCP tools over standard input and output. Your agents run this.
+    Mcp,
+    /// Record a hook's payload from standard input. Your agents' hooks run this.
+    Capture {
+        @cli.Command(positional, help: "claude or codex")
+        agent: str,
+    },
+    /// List what agents did in this project, newest first.
+    Log {
+        @cli.Command(help: "How many to list", default: "20")
+        limit: u64,
+    },
+    /// List what agents did that mentions every one of these words.
+    Search {
+        @cli.Command(positional, help: "Words to look for")
+        words: Vec<str>,
+    },
+    /// Show one event and its stored output.
+    Show {
+        @cli.Command(positional, help: "The event's ID")
+        id: str,
+    },
+    /// Delete one event and its stored output.
+    Forget {
+        @cli.Command(positional, help: "The event's ID")
+        id: str,
+    },
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     try {
         match cli.parse<Command>(std.os.args())? {
             .Audit { share } => run_audit(share)?
+            .Init { yes } => { let done = run_init(yes)?; if !done { return 1 } }
+            .Uninstall => run_uninstall()?
+            .Doctor => run_doctor()?
+            .Mcp => { let _ = data_home().prune(now_ms())?; serve(data_home(), here())? }
+            .Capture { agent } => run_capture(agent)
+            .Log { limit } => run_log("", limit)?
+            .Search { words } => run_log(std.text.join(words, " "), 20)?
+            .Show { id } => { let shown = run_show(id)?; if !shown { return 1 } }
+            .Forget { id } => { let gone = run_forget(id)?; if !gone { return 1 } }
         }
         0
     } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("marrow: $path: $kind"); 1 }
+        std.json.Bad { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("marrow: a settings file isn't plain JSON, so marrow left it alone"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("marrow: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("marrow: $message"); 1 }
         u => cli.report(u),
     }
 }
@@ -33,4 +81,178 @@ fn run_audit(share: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails
     let claude = std.path.join(agent_folder("CLAUDE_CONFIG_DIR", ".claude", home), "projects")
     let codex = std.path.join(agent_folder("CODEX_HOME", ".codex", home), "sessions")
     std.sys.Stdio.write_out(audit_folders(claude, codex).render(home, share))?
+}
+
+priv fn data_home() -> Home needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let share = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    Home { root: std.sys.Env.var_non_empty("MARROW_HOME") ?? std.path.join(share, "marrow") }
+}
+
+priv fn here() -> str needs { std.sys.Env, std.sys.Fs } { project_of(std.sys.Env.var_non_empty("PWD") ?? "/") }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// A hook must never get in an agent's way, so a failure is noted in a file and nothing else.
+fn run_capture(agent: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let home = data_home()
+    let who: Agent = if agent == "codex" { .Codex } else { .Claude }
+    let problem = try {
+        let payload = std.sys.Stdio.read_all_bytes(67108864)?
+        let _ = capture(home, who, payload.view_of())?
+        ""
+    } catch {
+        std.json.Bad { .. } => "the payload wasn't the JSON marrow expects",
+        std.sys.IoError { path, kind } => "$path: $kind",
+    }
+    if problem.is_empty() { return }
+    try {
+        home.prepare()?
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(home.root, "problems.log")), .Append, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${now_ms()} $agent $problem\n")?
+    } catch { std.sys.IoError { .. } => skip_line() }
+}
+
+fn run_log(query: str, limit: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let home = data_home()
+    let project = here()
+    let _ = home.prune(now_ms())?
+    let events = home.events(project)?
+    let found = find_events(events.items, query, limit)
+    if found.is_empty() { std.sys.Stdio.write_out("marrow has nothing${if query.is_empty() { "" } else { " like that" }} for $project\n")?; return }
+    let now = now_ms()
+    let out = ""
+    for event in found { out.push(event_line(event, now, verify(event))) }
+    if events.bad > 0 { out.push("${plural(events.bad, "line")} of the record could not be read\n") }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn run_show(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let home = data_home()
+    for event in home.events(here())?.items {
+        if event.id == id { std.sys.Stdio.write_out(event_text(home, event, now_ms(), MAX_OUTPUT))?; return true }
+    }
+    std.sys.Stdio.eprintln("marrow: no event $id in this project")
+    false
+}
+
+fn run_forget(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let gone = data_home().forget(here(), id)?
+    if gone { std.sys.Stdio.write_out("Deleted $id\n")? } else { std.sys.Stdio.eprintln("marrow: no event $id in this project") }
+    gone
+}
+
+/// An agent on this computer: its hook settings, and its own command for managing MCP servers.
+priv struct Setup { agent: Agent, name: str, folder: str, settings: str }
+
+priv fn setups() -> Vec<Setup> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let claude = agent_folder("CLAUDE_CONFIG_DIR", ".claude", home)
+    let codex = agent_folder("CODEX_HOME", ".codex", home)
+    let all = [
+        Setup { agent: .Claude, name: "Claude Code", folder: claude.clone(), settings: std.path.join(claude, "settings.json") },
+        Setup { agent: .Codex, name: "Codex", folder: codex.clone(), settings: std.path.join(codex, "hooks.json") },
+    ]
+    let found: Vec<Setup> = []
+    for setup in move all { if (std.sys.Fs.exists(setup.folder) ?? false) { found.push(move setup) } }
+    found
+}
+
+priv fn mcp_add(agent: Agent, program: str) -> Vec<str> {
+    match agent {
+        .Claude => ["claude", "mcp", "add", "--scope", "user", "marrow", "--", program.clone(), "mcp"],
+        .Codex => ["codex", "mcp", "add", "marrow", "--", program.clone(), "mcp"],
+    }
+}
+
+priv fn mcp_remove(agent: Agent) -> Vec<str> {
+    match agent {
+        .Claude => ["claude", "mcp", "remove", "--scope", "user", "marrow"],
+        .Codex => ["codex", "mcp", "remove", "marrow"],
+    }
+}
+
+/// Where this program is, as the hooks should call it: from how it was started, or from `PATH`.
+priv fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = match std.sys.Env.arg0_bytes() {
+        .Some(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? "marrow",
+        .None => "marrow",
+    }
+    if name.contains("/") { return file_key(name, std.sys.Env.var_non_empty("PWD") ?? "/") }
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    for folder in path.split(":") {
+        let full = std.path.join(folder, name)
+        if folder.starts_with("/") && (std.sys.Fs.exists(full) ?? false) { return full }
+    }
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".local/bin/marrow")
+}
+
+/// Runs one of the agents' own commands. When it can't, says what to run by hand.
+priv fn run_command(words: Vec<str>, quiet: bool) needs { std.sys.Stdio, std.sys.Process } {
+    let command = std.sys.command(words[0])
+    for i in 1..words.len() { command.args.push(words[i].clone()) }
+    let worked = try { let _ = std.sys.Process.run(command)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+    if !worked && !quiet { std.sys.Stdio.eprintln("  This didn't work, so please run it yourself: ${std.text.join(words, " ")}") }
+}
+
+fn run_init(yes: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let program = own_path()
+    let found = setups()
+    if found.is_empty() { std.sys.Stdio.eprintln("marrow: found neither Claude Code (~/.claude) nor Codex (~/.codex)"); return false }
+    let out = "marrow will record your agents' tool calls in ${data_home().root}, on this computer only.\n"
+    for setup in found {
+        out.push("\n${setup.name}\n  adds to ${setup.settings}:\n    after every tool call, run: ${hook_command(program, setup.agent)}\n  runs: ${std.text.join(mcp_add(setup.agent, program), " ")}\n")
+    }
+    out.push("\nSecrets are removed before anything is written, but no filter catches every secret. `marrow uninstall` undoes this.\n")
+    std.sys.Stdio.write_out(out)?
+    if !yes {
+        std.sys.Stdio.write_out("\nGo ahead? [y/N] ")?
+        let answer = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut answer)?
+        let said = answer.to_str() ?? ""
+        if said.trim() != "y" && said.trim() != "yes" { std.sys.Stdio.write_out("Nothing was changed.\n")?; return false }
+    }
+    let home = data_home()
+    // Every file is read and planned before any is written.
+    let changes: Vec<Change> = []
+    for setup in found { changes.push(plan_hooks(setup.settings, setup.agent, program)?) }
+    for i in 0..found.len() {
+        apply_hooks(home, found[i].agent, changes[i])?
+        run_command(mcp_remove(found[i].agent), true)
+        run_command(mcp_add(found[i].agent, program), false)
+        std.sys.Stdio.write_out("Added to ${found[i].name}\n")?
+        if found[i].agent == .Codex { std.sys.Stdio.write_out("  Codex asks you to approve new hooks: run /hooks in Codex, or it skips them.\n")? }
+    }
+    std.sys.Stdio.write_out("Start a new session, then run `marrow doctor`.\n")?
+    true
+}
+
+fn run_uninstall() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let home = data_home()
+    for setup in setups() {
+        let gone = remove_hooks(home, setup.agent, setup.settings)?
+        run_command(mcp_remove(setup.agent), true)
+        std.sys.Stdio.write_out("${setup.name}: ${if gone { "removed marrow's hooks" } else { "had no marrow hooks" }}\n")?
+    }
+    std.sys.Stdio.write_out("The record is still in ${home.root}. Delete that folder to erase it.\n")?
+}
+
+fn run_doctor() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let home = data_home()
+    let out = ""
+    for setup in setups() {
+        let hooked = (std.sys.Fs.read_text(setup.settings) ?? "").contains(MARK)
+        out.push("${setup.name}: ${if hooked { "hooks are set up" } else { "no hooks; run `marrow init`" }}\n")
+    }
+    let events = home.events(here())?
+    let count = events.items.len()
+    out.push("Record for ${here()}: ${plural(count, "event")}")
+    if count > 0 { out.push(", the last ${ago(events.items[count - 1].at, now_ms())}") }
+    if events.bad > 0 { out.push(", ${plural(events.bad, "line")} unreadable") }
+    let problems = (std.sys.Fs.read_text(std.path.join(home.root, "problems.log")) ?? "").lines()
+    out.push("\nHook problems: ${problems.len()}\n")
+    if !problems.is_empty() { out.push("  last: ${problems[problems.len() - 1]}\n") }
+    out.push("Data: ${home.root}\n")
+    std.sys.Stdio.write_out(out)?
 }

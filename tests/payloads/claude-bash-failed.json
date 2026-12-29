@@ -1,0 +1,19 @@
+{
+ "session_id": "s1",
+ "transcript_path": "/home/ana/.claude/projects/-repo/s1.jsonl",
+ "cwd": "/repo",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PostToolUseFailure",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "ls no-such-file",
+  "description": "List a nonexistent file"
+ },
+ "tool_use_id": "toolu_0125SVqA5YSCKwS72muZPRxU",
+ "error": "Exit code 2\nls: cannot access 'no-such-file': No such file or directory",
+ "is_interrupt": false,
+ "duration_ms": 28
+}

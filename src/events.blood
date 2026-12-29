@@ -1,0 +1,192 @@
+/// The record: one JSON line per event, in one append-only file per project. Everything else marrow
+/// shows is worked out from it.
+namespace marrow
+
+/// Outputs beyond this many bytes keep their start and end only.
+const MAX_OUTPUT: u64 = 65536
+const MAX_INPUT: u64 = 4000
+
+/// Something an execution depended on or changed, with a hash of its content at that moment.
+/// `hash` is empty when there was nothing to hash, as for a web page or a deleted file.
+@derive(Eq, Show, std.Json)
+pub struct Evidence { pub kind: SourceKind, pub key: str, pub hash: str = "" }
+
+/// One tool call by one agent.
+@derive(Eq, Show, std.Json)
+pub struct Execution {
+    pub v: u64 = 1,
+    pub id: str,
+    /// Milliseconds since 1970.
+    pub at: u64,
+    pub agent: str,
+    pub session: str,
+    /// The repository's main folder, or the working folder outside a repository.
+    pub project: str,
+    pub cwd: str,
+    pub tool: str,
+    pub class: Class,
+    /// The command, path, URL or arguments, with secrets removed.
+    pub input: str,
+    /// Whether it succeeded, when the agent said so.
+    pub ok: Option<bool> = .None,
+    /// The check's exit code may be hidden by a pipe or a later command.
+    pub exit_hidden: bool = false,
+    /// The evidence is everything the result depended on.
+    pub covered: bool = false,
+    pub evidence: Vec<Evidence> = [],
+    /// The name of the stored output, or empty when none was stored.
+    pub output: str = "",
+    pub output_bytes: u64 = 0,
+}
+
+/// Where marrow keeps its data.
+pub struct Home { pub root: str }
+
+pub fn Home.log_of(home: Home, project: str) -> str {
+    std.path.join(std.path.join(home.root, "events"), "${short_hash(std.bytes.of_str(project))}.jsonl")
+}
+
+pub fn Home.blob(home: Home, hash: str) -> str { std.path.join(std.path.join(home.root, "blobs"), hash) }
+
+/// Makes the folders, readable by their owner only.
+pub fn Home.prepare(home: Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(home.root)? {
+        let parent = std.path.parent(home.root) ?? "/"
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    private_dir(home.root)?
+    private_dir(std.path.join(home.root, "events"))?
+    private_dir(std.path.join(home.root, "blobs"))?
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(path), 448)? } catch {
+        // Two hooks can start at once, so the folder may appear between a look and this.
+        std.sys.IoError { path: at, kind } => if !(std.sys.Fs.exists(path)?) { fail std.sys.IoError { path: at, kind } }
+    }
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in bytes {
+        let high = (b / 16).to_u64()
+        let low = (b % 16).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+pub fn content_hash(bytes: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(bytes)
+    let full = h.finish()
+    hex(full[0..16])
+}
+
+priv fn short_hash(bytes: [u8]) -> str { content_hash(bytes)[0..12].clone() }
+
+/// Adds `event` to its project's log. One write to a file opened for appending, so events from
+/// processes that run at once don't mix. The line break comes first: if an earlier write was cut
+/// off, this event still starts on a line of its own.
+pub fn Home.append(home: Home, event: Execution) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = home.log_of(event.project)
+    let line = "\n${std.json.encode(event)}\n"
+    std.sys.Fs.with_lock("$path.lock", .Shared) {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    }?
+}
+
+/// Stores `text` and returns its name, which is its hash.
+pub fn Home.store(home: Home, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = content_hash(std.bytes.of_str(text))
+    let path = home.blob(hash)
+    if !(std.sys.Fs.exists(path)?) {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+    hash
+}
+
+/// A project's events, oldest first, each once. A line that can't be read is counted in `bad`.
+pub struct Events { pub items: Vec<Execution>, pub bad: u64 }
+
+pub fn Home.events(home: Home, project: str) -> Events needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = home.log_of(project)
+    if !(std.sys.Fs.exists(path)?) { return Events { items: [], bad: 0 } }
+    let bytes = std.sys.Fs.read(path)?
+    parse_events(bytes.view_of())
+}
+
+pub fn parse_events(text: [u8]) -> Events {
+    let found = Events { items: [], bad: 0 }
+    let seen: Set<str> = Set.new()
+    for_each_line(text) { line =>
+        try {
+            let event = std.json.decode<Execution>(std.text.from_utf8_slice(line)?)?
+            if seen.insert(event.id.clone()) { found.items.push(move event) }
+        } catch { std.json.Bad { .. } | std.Malformed { .. } => found.bad += 1 }
+    }
+    found
+}
+
+/// Removes the event `id` from the log, and its output unless another event has the same one.
+pub fn Home.forget(home: Home, project: str, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = home.log_of(project)
+    if !(std.sys.Fs.exists(path)?) { return false }
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        let before = home.events(project)?
+        let kept = ""
+        let gone = ""
+        let removed = false
+        for event in before.items {
+            if event.id == id { gone = event.output.clone(); removed = true } else { kept.push("${std.json.encode(event)}\n") }
+        }
+        if !removed { return false }
+        let shared = false
+        for event in before.items { if event.id != id && event.output == gone { shared = true } }
+        std.sys.Fs.write_atomic(path, kept)?
+        if !gone.is_empty() && !shared && std.sys.Fs.exists(home.blob(gone))? { std.sys.Fs.remove(home.blob(gone))? }
+        true
+    }?
+}
+
+/// How long an output is kept. What was run, and whether it still holds, stays in the record.
+const KEEP_OUTPUT_MS: u64 = 2592000000
+
+/// Deletes outputs that were stored more than 30 days ago. Returns how many.
+pub fn Home.prune(home: Home, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(home.root, "blobs")
+    if !(std.sys.Fs.exists(folder)?) { return 0 }
+    let gone = 0u64
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind != .File { continue }
+        let path = std.path.join(folder, entry.name)
+        let stored = (std.num.max(std.sys.Fs.stat(path)?.modified.ns, 0) / 1000000).to_u64()
+        if stored + KEEP_OUTPUT_MS < now { std.sys.Fs.remove(path)?; gone += 1 }
+    }
+    gone
+}
+
+/// The main folder of the repository around `cwd`, shared by its worktrees, or `cwd` itself.
+pub fn project_of(cwd: str) -> str needs { std.sys.Fs } {
+    let at = std.path.normalize(cwd)
+    while true {
+        let git = std.path.join(at, ".git")
+        if (std.sys.Fs.exists(git) ?? false) {
+            // In a worktree, `.git` is a file that says `gitdir: /main/.git/worktrees/name`.
+            let text = std.sys.Fs.read_text(git) ?? ""
+            let mark = text.find("/.git/worktrees/") ?? text.len()
+            if text.starts_with("gitdir: /") && mark < text.len() { return text["gitdir: ".len()..mark].clone() }
+            return at
+        }
+        let up = std.path.parent(at) ?? at.clone()
+        if up == at || up.is_empty() { break }
+        at = move up
+    }
+    std.path.normalize(cwd)
+}

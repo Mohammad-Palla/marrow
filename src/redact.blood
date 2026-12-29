@@ -1,0 +1,124 @@
+/// Removes secrets before anything is written to disk.
+///
+/// It errs towards removing too much. It can't recognize a secret with no telling name or prefix,
+/// so outputs that come from files such as `.env` are not stored at all: see `is_secret_file`.
+namespace marrow
+
+const REDACTED: str = "[redacted]"
+
+/// Starts of well-known tokens. A word that starts with one and goes on is a secret.
+const TOKEN_STARTS: [str; 24] = [
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "pk_live_", "whsec_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xapp-", "AKIA", "ASIA", "AIza", "ya29.", "npm_", "hf_", "eyJ",
+]
+
+/// A name that ends with one of these holds a secret.
+const SECRET_NAMES: [str; 16] = [
+    "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "api_key", "api-key", "access_key",
+    "access-key", "private_key", "private-key", "secret_key", "credential", "credentials",
+]
+
+pub fn redact(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    let n = text.len()
+    // The next value belongs to a secret name, or follows `Bearer`.
+    let expects = false
+    while at < n {
+        if text[at..].starts_with("-----BEGIN ") {
+            if private_key_end(text, at) is .Some(end) { out.push(REDACTED); at = end; continue }
+        }
+        if !is_word_byte(text.byte(at)) {
+            let c = text.byte(at)
+            // A value can follow its name after quotes, spaces, `=` and `:`, but not on a later line.
+            if c == '\n' || c == ',' || c == ';' || c == '&' || c == '|' || c == '}' { expects = false }
+            let end = next_boundary(text, at + 1)
+            out.push(text[at..end])
+            at = end
+            continue
+        }
+        let end = at
+        while end < n && is_word_byte(text.byte(end)) { end += 1 }
+        let word = text[at..end]
+        let follows = end < n && (text.byte(end) == '=' || text.byte(end) == ':' || text.byte(end) == '"' || text.byte(end) == '\'' || text.byte(end) == ' ')
+        if text[end..].starts_with("@") && url_password(text, at) {
+            out.push(REDACTED)
+            expects = false
+        } else if is_scheme_word(word) {
+            // `Authorization: Bearer abc`: the secret is the word after this one.
+            out.push(word)
+            expects = true
+        } else if expects {
+            out.push(REDACTED)
+            expects = false
+        } else if is_token(word) {
+            out.push(REDACTED)
+        } else {
+            out.push(word)
+            expects = follows && is_secret_name(word, text[end..])
+        }
+        at = end
+    }
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    b >= 128 || is_name_byte(b) || b == '-' || b == '.' || b == '/' || b == '+' || b == '~' || b == '%' || b == '$' || b == '!' || b == '*' || b == '#' || b == '^'
+}
+
+priv fn is_token(word: str) -> bool {
+    for start in TOKEN_STARTS {
+        if word.starts_with(start) && word.len() >= start.len() + 12 { return true }
+        // Also inside a word, as in `key/ghp_...`.
+        if word.contains("/$start") && word.len() >= start.len() + 13 { return true }
+    }
+    false
+}
+
+priv fn is_scheme_word(word: str) -> bool { word == "Bearer" || word == "bearer" || word == "Basic" }
+
+/// Whether `word`, followed by `rest`, names a secret. After a space alone only a flag such as
+/// `--token abc` does, so that prose about a token is left as it is.
+priv fn is_secret_name(word: str, rest: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    let named = lower == "authorization" || lower == "cookie" || lower == "set-cookie"
+    for name in SECRET_NAMES {
+        if lower.ends_with(name) { named = true }
+    }
+    if !named { return false }
+    if !rest.starts_with(" ") { return true }
+    if word.starts_with("--") { return true }
+    let after = rest.trim()
+    after.starts_with("=") || after.starts_with(":")
+}
+
+/// Whether the word at `at` is the password in `scheme://user:password@host`.
+priv fn url_password(text: str, at: u64) -> bool {
+    if at < 1 || text.byte(at - 1) != ':' { return false }
+    let start = at - 1
+    while start > 0 && is_word_byte(text.byte(start - 1)) { start -= 1 }
+    start >= 1 && (text[..at].contains("://"))
+}
+
+/// The end of the private key block that starts at `at`, or `.None` when it's something else.
+priv fn private_key_end(text: str, at: u64) -> Option<u64> {
+    let line = text.find_from("\n", at) ?? text.len()
+    if !text[at..line].contains("PRIVATE KEY") { return .None }
+    let close = text.find_from("-----END ", at) ?? text.len()
+    if close == text.len() { return .Some(close) }
+    .Some(text.find_from("\n", close) ?? text.len())
+}
+
+/// Whether `path` names a file whose content must never be stored.
+pub fn is_secret_file(path: str) -> bool {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let leaf = path[start..].clone()
+    let name = std.text.ascii_lower_str(leaf)
+    if name.starts_with(".env") && !name.ends_with(".example") && !name.ends_with(".sample") { return true }
+    if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") { return true }
+    if name.starts_with("credentials") || name.starts_with("secrets.") { return true }
+    if name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12") || name.ends_with(".pfx") || name.ends_with(".kdbx") { return true }
+    name == ".netrc" || name == ".npmrc" || name == ".pypirc" || name == ".pgpass" || name == ".git-credentials" || name == "auth.json"
+        || name == ".claude.json" || name == ".htpasswd"
+}

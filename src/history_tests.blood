@@ -1,0 +1,151 @@
+namespace marrow
+
+/// Runs `body` over an in-memory disk that holds one small repository.
+priv fn payload(tool: str, input: str, response: str, id: str) -> str {
+    "{\"session_id\":\"s1\",\"cwd\":\"/repo\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"$tool\",\"tool_input\":$input,\"tool_response\":$response,\"tool_use_id\":\"$id\"}"
+}
+
+priv fn shell(command: str, out: str, id: str) -> str {
+    payload("Bash", "{\"command\":\"$command\"}", "{\"stdout\":\"$out\",\"stderr\":\"\",\"interrupted\":false}", id)
+}
+
+test "a read stands until its file changes, and stands again when the change is undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/a.ts", "one")?
+        let id = capture(home, .Claude, shell("cat a.ts", "one", "t1"))? ?? ""
+        let events = home.events("/repo")?
+        assert events.items.len() == 1 && events.bad == 0
+        assert events.items[0].id == id && events.items[0].class == .Read && events.items[0].covered
+        assert verify(events.items[0]).standing == .Valid
+        std.sys.write_text("/repo/a.ts", "two")?
+        assert verify(events.items[0]).standing == .Stale && verify(events.items[0]).why == "a.ts has changed"
+        std.sys.write_text("/repo/a.ts", "one")?
+        assert verify(events.items[0]).standing == .Valid
+        std.sys.Fs.remove("/repo/a.ts")?
+        assert verify(events.items[0]).standing == .Stale
+    }
+}
+
+test "marrow only calls a result valid when it saw everything the result came from" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.ts", "one")?
+        let _ = capture(home, .Claude, shell("grep -rn x src", "", "t1"))?
+        let _ = capture(home, .Claude, shell("npm test", "ok", "t2"))?
+        let _ = capture(home, .Claude, shell("npm test | tail -3", "ok", "t3"))?
+        let _ = capture(home, .Claude, shell("git push", "ok", "t4"))?
+        let _ = capture(home, .Claude, payload("WebFetch", "{\"url\":\"https://example.com\"}", "{\"code\":200,\"result\":\"hi\"}", "t5"))?
+        let events = home.events("/repo")?.items
+        assert events.len() == 5
+        for event in events { assert verify(event).standing == .Recheck }
+        assert !events[1].exit_hidden && events[2].exit_hidden
+        assert events[3].class == .Other
+        assert events[4].evidence == [Evidence { kind: .Url, key: "https://example.com" }]
+    }
+}
+
+test "a planted secret reaches neither the record nor the stored outputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        let secret = "Zq8kWv3nPx7Rt2Ym5Lc9"
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/.env", "X=$secret")?
+        let _ = capture(home, .Claude, shell("cat .env", "X=$secret", "t1"))?
+        let _ = capture(home, .Claude, shell("curl -H 'Authorization: Bearer $secret' x.dev", "token: $secret", "t2"))?
+        let _ = capture(home, .Claude, payload("Read", "{\"file_path\":\"/repo/.env\"}", "{\"file\":{\"content\":\"X=$secret\"}}", "t3"))?
+        let _ = capture(home, .Claude, payload("mcp__x__login", "{\"password\":\"$secret\"}", "[{\"type\":\"text\",\"text\":\"api_key=$secret\"}]", "t4"))?
+        assert home.events("/repo")?.items.len() == 4
+        for path in all_files("/data")? { assert !std.sys.Fs.read_text(path)?.contains(secret) }
+    }
+}
+
+priv fn all_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(root)? {
+        let path = std.path.join(root, entry.name)
+        if entry.kind == .Dir { for inner in move all_files(path)? { found.push(move inner) } } else { found.push(move path) }
+    }
+    found
+}
+
+test "forgetting an event removes its output, unless another event has the same one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        let one = capture(home, .Claude, shell("git status", "same", "t1"))? ?? ""
+        let two = capture(home, .Claude, shell("git status -s", "same", "t2"))? ?? ""
+        let blob = home.blob(home.events("/repo")?.items[0].output)
+        assert home.forget("/repo", one)? && std.sys.Fs.exists(blob)?
+        assert home.forget("/repo", two)? && !std.sys.Fs.exists(blob)?
+        assert !(home.forget("/repo", two)?) && home.events("/repo")?.items.is_empty()
+    }
+}
+
+test "a record cut off anywhere loses only its last event" {
+    let line = std.json.encode(Execution { id: "aa", at: 1, agent: "claude", session: "s", project: "/r", cwd: "/r", tool: "Bash", class: .Read, input: "ls é" })
+    let next = std.json.encode(Execution { id: "bb", at: 2, agent: "codex", session: "s", project: "/r", cwd: "/r", tool: "Bash", class: .Read, input: "pwd" })
+    let bytes = std.bytes.of_str(line)
+    for cut in 0..bytes.len() {
+        // The event cut off, then one added later by another process.
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(bytes.view_of()[0..cut])
+        text.push_str("\n$next\n")
+        let events = parse_events(text.view_of())
+        assert events.items.len() == 1 && events.items[0].id == "bb"
+    }
+    assert parse_events(std.bytes.of_str("$line\n$line\n")).items.len() == 1
+}
+
+test "codex payloads are read: patches, exit codes and string outputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.ts", "one")?
+        let _ = capture(home, .Codex, payload("apply_patch", "{\"command\":\"*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-x\\n+y\\n*** Add File: b.ts\\n+z\\n*** End Patch\"}", "\"Exit code: 0\\nDone\"", "k1"))?
+        let _ = capture(home, .Codex, payload("Bash", "{\"command\":\"npm test\"}", "\"Exit code: 1\\nOutput:\\nboom\"", "k2"))?
+        let events = home.events("/repo")?.items
+        assert events[0].class == .Edit && events[0].evidence.len() == 2 && events[0].evidence[1].key == "/repo/b.ts"
+        assert events[0].ok == .Some(true) && events[1].ok == .Some(false)
+    }
+}
+
+test "worktrees share their repository's record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/main/.git/worktrees/w")?
+        std.sys.Fs.make_dir_all("/main/src/deep")?
+        std.sys.Fs.make_dir_all("/w/src")?
+        std.sys.write_text("/w/.git", "gitdir: /main/.git/worktrees/w\n")?
+        assert project_of("/main/src/deep") == "/main" && project_of("/w/src") == "/main"
+        assert project_of("/elsewhere") == "/elsewhere"
+    }
+}
+
+test "searching needs every word and lists the newest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        for command in ["git log a.ts", "git status", "git log b.ts"] { let _ = capture(home, .Claude, shell(command, "x", command))? }
+        let events = home.events("/repo")?.items
+        assert find_events(events, "", 10).len() == 3
+        let found = find_events(events, "LOG git", 10)
+        assert found.len() == 2 && found[0].input == "git log b.ts"
+        assert find_events(events, "git nothing", 10).is_empty()
+    }
+}
+
+test "agents' housekeeping calls are not recorded" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = Home { root: "/data/marrow" }
+        for tool in ["ToolSearch", "mcp__marrow__execution_find", "TodoWrite"] {
+            assert capture(home, .Claude, payload(tool, "{}", "{}", tool))? == .None
+        }
+        assert home.events("/repo")?.items.is_empty()
+    }
+}
+
+test "paths inside the project are shown from its folder" {
+    assert local_path("/repo/src/a.ts", "/repo") == "src/a.ts"
+    assert local_path("/repository/a.ts", "/repo") == "/repository/a.ts"
+    assert local_path("cat a.ts", "/repo") == "cat a.ts"
+}

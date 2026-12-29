@@ -1,0 +1,162 @@
+/// Turns a hook's payload into an event. Claude Code and Codex send nearly the same shape.
+namespace marrow
+
+/// A bigger file than this isn't hashed, so that a hook stays quick.
+const MAX_HASHED: u64 = 8388608
+const MAX_EVIDENCE: u64 = 16
+
+/// Records the tool call in `payload`, or returns `.None` when it isn't one marrow records.
+pub fn capture(home: Home, agent: Agent, payload: [u8]) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad, std.sys.IoError } {
+    let root = std.json.Cursor.new(payload)
+    let event = root.str_or("hook_event_name", "")?
+    if event != "PostToolUse" && event != "PostToolUseFailure" { return .None }
+    let tool = root.str_or("tool_name", "")?
+    if tool.is_empty() || is_housekeeping(tool) { return .None }
+    let cwd = root.str_or("cwd", "/")?
+    let .Some(input) = root.opt_field("tool_input")? else { return .None }
+    let command = if input.kind()? == .Object { input.str_or("command", "")? } else { "" }
+    let class = class_of_tool(tool, command)
+    let sources = if class == .Edit { edited_files(tool, input, command, cwd)? } else { tool_sources(tool, input, cwd)? }
+
+    let answer = Answer { text: "", ok: .None }
+    if event == "PostToolUseFailure" {
+        answer = Answer { text: root.str_or("error", "")?, ok: .Some(false) }
+    } else if root.opt_field("tool_response")? is .Some(response) {
+        answer = answer_of(agent, tool, response)?
+    }
+
+    let shell = tool == "Bash" || tool == "exec_command"
+    // The output of `cat .env` is a secret whatever it looks like.
+    let secret = touches_secret(command)
+    for source in sources { if is_secret_file(source.key) { secret = true } }
+    let shown = if secret { "" } else { redact(answer.text) }
+    // The file itself is there to read again, and an edit's result repeats the file.
+    let keeps = !secret && !shown.is_empty() && class != .Edit && tool != "Read" && tool != "NotebookRead"
+
+    home.prepare()?
+    let record = Execution {
+        id: short_hash(std.bytes.of_str("${root.str_or("session_id", "")?}/${root.str_or("tool_use_id", "")?}")),
+        at: (std.sys.Clock.wall().ns / 1000000).to_u64(),
+        agent: agent.label(),
+        session: root.str_or("session_id", "")?,
+        project: project_of(cwd),
+        cwd: cwd.clone(),
+        tool: tool.clone(),
+        class,
+        input: shorten(redact(described(input, command)?), MAX_INPUT),
+        ok: answer.ok,
+        exit_hidden: class == .Check && hides_exit_code(command),
+        covered: class == .Read && !sources.is_empty() && (!shell || names_all_sources(command)),
+        evidence: evidence_of(sources),
+        output: if keeps { home.store(shorten(shown, MAX_OUTPUT))? } else { "" },
+        output_bytes: answer.text.len(),
+    }
+    home.append(record)?
+    .Some(record.id.clone())
+}
+
+/// Calls that say nothing about the project: marrow's own, and the agent managing itself.
+priv fn is_housekeeping(tool: str) -> bool {
+    if tool.starts_with("mcp__marrow__") { return true }
+    match tool {
+        "ToolSearch" | "TodoWrite" | "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode" | "TaskOutput" | "TaskStop" | "ScheduleWakeup" | "update_plan" | "write_stdin" => true,
+        _ => false,
+    }
+}
+
+priv struct Answer { text: str, ok: Option<bool> }
+
+/// What came back, as text, and whether it worked if the agent says so.
+priv fn answer_of(agent: Agent, tool: str, response: std.json.Cursor) -> Answer fails { std.json.Bad } {
+    let kind = response.kind()?
+    if kind == .Str {
+        let text = response.as_str()?
+        let ok: Option<bool> = if agent == .Codex { codex_exit(text) } else { .None }
+        return Answer { text, ok }
+    }
+    if kind != .Object { return Answer { text: raw_text(response)?, ok: .None } }
+    if response.opt_field("stdout")?.is_some() {
+        let out = response.str_or("stdout", "")?
+        let err = response.str_or("stderr", "")?
+        if !err.is_empty() { out.push("\n"); out.push(err) }
+        // A command that still runs hasn't succeeded yet.
+        let running = response.opt_field("backgroundTaskId")?.is_some() || response.bool_or("interrupted", false)?
+        return Answer { text: move out, ok: if running { .None } else { .Some(true) } }
+    }
+    if tool == "WebFetch" {
+        let code = response.u64_or("code", 0)?
+        return Answer { text: response.str_or("result", "")?, ok: .Some(code >= 200 && code < 300) }
+    }
+    Answer { text: raw_text(response)?, ok: if agent == .Claude { .Some(true) } else { .None } }
+}
+
+priv fn raw_text(response: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(response.raw()?) ?? ""
+}
+
+/// Codex tells the model `Exit code: 1` or `Process exited with code 1`.
+priv fn codex_exit(text: str) -> Option<bool> {
+    for mark in ["Exit code: ", "exited with code "] {
+        let at = text.find(mark) ?? text.len()
+        if at < text.len() && at < 400 { return .Some(text[at + mark.len()..].starts_with("0")) }
+    }
+    .None
+}
+
+/// The input as one line a person would recognize.
+priv fn described(input: std.json.Cursor, command: str) -> str fails { std.json.Bad } {
+    if !command.is_empty() { return command.clone() }
+    if input.kind()? != .Object { return raw_text(input)? }
+    for key in ["file_path", "notebook_path", "url", "query"] {
+        if input.opt_field(key)? is .Some(value) {
+            if value.kind()? == .Str { return value.as_str()? }
+        }
+    }
+    raw_text(input)?
+}
+
+/// The files an edit touched. Codex names them inside the patch.
+priv fn edited_files(tool: str, input: std.json.Cursor, command: str, cwd: str) -> Vec<Source> fails { std.json.Bad } {
+    let found: Vec<Source> = []
+    if tool != "apply_patch" {
+        let path = input.str_or("file_path", input.str_or("notebook_path", "")?)?
+        if !path.is_empty() { found.push(Source { kind: .File, key: file_key(path, cwd) }) }
+        return found
+    }
+    for line in command.lines() {
+        for mark in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+            if line.starts_with(mark) { add_source(mut found, Source { kind: .File, key: file_key(line[mark.len()..].trim(), cwd) }) }
+        }
+    }
+    found
+}
+
+priv fn touches_secret(command: str) -> bool {
+    for word in shell_words(command) { if is_secret_file(word.text) { return true } }
+    false
+}
+
+priv fn evidence_of(sources: Vec<Source>) -> Vec<Evidence> needs { std.sys.Fs } {
+    let found: Vec<Evidence> = []
+    for source in sources {
+        if found.len() == MAX_EVIDENCE { break }
+        let hash = if source.kind == .File { file_hash(source.key) } else { "" }
+        found.push(Evidence { kind: source.kind, key: source.key.clone(), hash })
+    }
+    found
+}
+
+/// The hash of a file's content, or empty when it's missing, too big or not a plain file.
+pub fn file_hash(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_HASHED) catch { std.sys.IoError { .. } => return "" }
+    content_hash(bytes.view_of())
+}
+
+/// `text` with its middle left out if it's longer than `most` bytes.
+priv fn shorten(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let head = text.floor_char_boundary(most * 3 / 4)
+    let tail = text.floor_char_boundary(text.len() - most / 4)
+    "${text[0..head].clone()}\n[... ${grouped(tail - head)} bytes left out by marrow ...]\n${text[tail..].clone()}"
+}
