@@ -17,8 +17,10 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 file="marrow-$target.tar.gz"
-curl -fsSL "$base/$file" -o "$tmp/$file" || die "could not download $file"
-curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" || die "could not download checksums"
+# A stalled connection is dropped after 15 seconds and tried again, instead of hanging.
+fetch() { curl -fsSL --connect-timeout 15 --speed-limit 100 --speed-time 15 --retry 3 "$1" -o "$2"; }
+fetch "$base/$file" "$tmp/$file" || die "could not download $file"
+fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" || die "could not download checksums"
 want=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS.txt")
 [ -n "$want" ] || die "no checksum listed for $file"
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/$file" | cut -d' ' -f1)
