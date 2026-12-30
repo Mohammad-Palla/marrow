@@ -14,6 +14,8 @@ marrow init      # shows every change it would make, then asks
 
 This adds a hook that runs after every tool call, and an MCP server, to Claude Code and Codex. Start a new session, and check it with `marrow doctor`. Codex also asks you to approve the hook once, with `/hooks`.
 
+> **Codex support is new.** It follows Codex's documented hook format and is tested with made-up calls, but not yet in a real Codex session. If `marrow log` stays empty after a Codex session, please open an issue.
+
 From then on, each agent can ask what earlier ones did in the same repository. So can you:
 
 ```text
